@@ -421,15 +421,27 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
       (evil-insert-state-p)
       (and (fboundp 'evil-emacs-state-p) (evil-emacs-state-p))))
 
+(defun ecoin--excluded-file-p (file)
+  "Non-nil if FILE, or the file it is a backup of, matches an exclusion regexp."
+  (let* ((case-fold-search nil)
+         (name (expand-file-name file))
+         (original (file-name-sans-versions name)))
+    (cl-some (lambda (re)
+               (or (string-match-p re name) (string-match-p re original)))
+             ecoin-exclude-file-regexps)))
+
 (defun ecoin--excluded-p ()
   "Non-nil if this buffer must never be sent anywhere."
   (condition-case nil
-      (or (and buffer-file-name
-               (let ((file (expand-file-name buffer-file-name))
-                     (case-fold-search nil))
-                 (cl-some (lambda (re) (string-match-p re file))
-                          ecoin-exclude-file-regexps)))
-          (run-hook-with-args-until-success 'ecoin-exclude-functions))
+      (let ((base (buffer-base-buffer)))
+        (or (with-current-buffer (or base (current-buffer))
+              (let ((file (and buffer-file-name (expand-file-name buffer-file-name)))
+                    (true (and buffer-file-truename
+                               (expand-file-name buffer-file-truename))))
+                (or (and file (ecoin--excluded-file-p file))
+                    (and true (not (equal true file)) (ecoin--excluded-file-p true))
+                    (run-hook-with-args-until-success 'ecoin-exclude-functions))))
+            (and base (run-hook-with-args-until-success 'ecoin-exclude-functions))))
     ;; Fail closed: this runs from a command hook, which must not break.
     (error t)))
 
