@@ -232,6 +232,7 @@ Lower than for a user request because a prefetch holds the single flight."
   warmup                                ; fills the server's KV cache only
   ring                                  ; the `ecoin-llama--ring' it sends
   extra                                 ; the `input_extra' vector it sent
+  ghost                                 ; the text a prefetch assumes accepted
   sent                                  ; `float-time' of the send
   waited)                               ; queued behind another request
 
@@ -656,11 +657,11 @@ once, unless the returned connection is cancelled."
   (when (eq job ecoin-llama--inflight) (setq ecoin-llama--inflight nil)))
 
 (defun ecoin-llama--finish (job)
-  "Mark JOB served; the retry timer starts the next one."
+  "Mark JOB served; a timer starts the next one at once."
   (setf (ecoin-llama--job-done job) t
         (ecoin-llama--job-conn job) nil)
   (when (eq job ecoin-llama--inflight) (setq ecoin-llama--inflight nil))
-  (when ecoin-llama--queued (ecoin-llama--arm-retry)))
+  (when ecoin-llama--queued (ecoin-llama--arm-retry 0)))
 
 (defun ecoin-llama--fail (job reason)
   "Finish JOB and, unless it was cancelled, tell its callback once why: REASON."
@@ -681,11 +682,16 @@ once, unless the returned connection is cancelled."
                 (ecoin--log "request: %s" ,text)
                 (ecoin-llama--fail ,job ,text))))))
 
-(defun ecoin-llama--arm-retry ()
-  "Make sure the queued job is looked at again soon, without an idle timer."
+(defun ecoin-llama--arm-retry (&optional delay)
+  "Make sure the queued job is looked at again soon, without an idle timer.
+With DELAY, in seconds, replace an armed timer."
+  (when (and delay ecoin-llama--retry-timer)
+    (cancel-timer ecoin-llama--retry-timer)
+    (setq ecoin-llama--retry-timer nil))
   (unless ecoin-llama--retry-timer
     (setq ecoin-llama--retry-timer
-          (run-with-timer ecoin-llama-retry-delay nil #'ecoin-llama--retry))))
+          (run-with-timer (or delay ecoin-llama-retry-delay) nil
+                          #'ecoin-llama--retry))))
 
 (defun ecoin-llama--retry ()
   "Start the queued job if nothing is in flight."
@@ -709,12 +715,32 @@ once, unless the returned connection is cancelled."
                    (> (count-lines (min a b) (max a b))
                       ecoin-llama-n-suffix))))))))
 
+(defun ecoin-llama--prefetch-serves-p (prefetch job)
+  "Non-nil if the answer of PREFETCH can still serve JOB.
+That is, the text typed since it was sent agrees with the ghost it assumed."
+  (let ((buffer (ecoin-llama--job-buffer prefetch))
+        (from (ecoin-llama--job-point prefetch))
+        (to (ecoin-llama--job-point job))
+        (ghost (ecoin-llama--job-ghost prefetch)))
+    (and (eq buffer (ecoin-llama--job-buffer job))
+         (buffer-live-p buffer)
+         (<= from to)
+         (with-current-buffer buffer
+           (save-restriction
+             (widen)
+             (and (<= to (point-max))
+                  (string-prefix-p (buffer-substring-no-properties
+                                    from (min to (+ from (length ghost))))
+                                   ghost)))))))
+
 (defun ecoin-llama--submit (job)
   "Start JOB now, or queue it behind the request in flight."
   (when-let* ((cur ecoin-llama--inflight))
-    ;; A prefetch is never cancelled by a trigger; the trigger waits for it.
-    (when (and (not (ecoin-llama--background-job-p cur))
-               (ecoin-llama--far-p cur job))
+    ;; A warm-up is never cancelled by a trigger; the trigger waits for it.
+    (when (cond ((ecoin-llama--job-prefetch cur)
+                 (not (ecoin-llama--prefetch-serves-p cur job)))
+                ((not (ecoin-llama--job-warmup cur))
+                 (ecoin-llama--far-p cur job)))
       (ecoin-llama--abort cur)))
   (when ecoin-llama--queued
     (setf (ecoin-llama--job-done ecoin-llama--queued) t
@@ -861,8 +887,10 @@ Return the reason, plain text."
          (if (plist-get props :is_sleeping) 'sleeping 'ready)))
       ;; A background request must not wake a server that went to sleep.
       (if (or (ecoin-llama--job-callback job)
-              (and (ecoin-llama--background-job-p job)
-                   (eq ecoin-llama--state 'ready)))
+              (if (ecoin-llama--background-job-p job)
+                  (eq ecoin-llama--state 'ready)
+                ;; A cancelled request's timeout is still reported; not resent.
+                (eq next #'ecoin-llama--after-timeout)))
           (funcall next job)
         (ecoin-llama--finish job))))))
 
@@ -1004,10 +1032,10 @@ Return the reason, plain text."
       (ecoin-llama--set-state 'error "llama server did not wake up in time"))
     (ecoin-llama--finish job))
    ((eq ecoin-llama--state 'sleeping)
-    (if (not (ecoin-llama--job-waking job))
-        (ecoin-llama--send job)
-      (ecoin-llama--set-state 'error "llama server did not wake up in time")
-      (ecoin-llama--fail job ecoin-llama--last-error)))
+    (cond ((not (ecoin-llama--job-callback job)) (ecoin-llama--finish job))
+          ((not (ecoin-llama--job-waking job)) (ecoin-llama--send job))
+          (t (ecoin-llama--set-state 'error "llama server did not wake up in time")
+             (ecoin-llama--fail job ecoin-llama--last-error))))
    (t
     (let ((seconds (ecoin-llama--timeout job)))
       (setq ecoin-llama--last-error (format "no completion within %s s" seconds))
@@ -1536,6 +1564,7 @@ it would only hold the single flight."
            (ecoin-llama--make-job :buffer buffer :point (point)
                                   :tick (buffer-chars-modified-tick)
                                   :ctx ctx :target target :prefetch t
+                                  :ghost (ecoin--overlay-ghost)
                                   :ring (ecoin-llama--current-ring))))))))
 
 (defun ecoin-llama--note-shown (item)
@@ -2062,11 +2091,13 @@ also evicts from the queue."
 
 (defun ecoin-llama--ring-promote ()
   "Move one queued chunk into the ring and warm the server's cache with it.
-Only when a background request is allowed and the server is idle; never
-probes, since the ring has no business waking a sleeping model."
+Only when a background request is allowed, the server is idle and no ghost
+shows (its prefetch would be lost); never probes, to not wake the model."
   (when-let* ((last ecoin-llama--last-ring)
               (ring (car last))
               ((ecoin-llama--ring-queue ring))
+              ((not (and (buffer-live-p (cdr last))
+                         (with-current-buffer (cdr last) (ecoin--visible-p)))))
               ((ecoin-llama--background-ok-p))
               ((not ecoin-llama--inflight))
               ((not ecoin-llama--queued))
