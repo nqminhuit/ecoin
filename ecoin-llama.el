@@ -182,7 +182,8 @@ Lower than for a user request because a prefetch holds the single flight."
 (defconst ecoin-llama--backoff-max 60 "Seconds of the longest backoff.")
 
 (defvar ecoin-llama--state 'unknown
-  "Server state; see the state machine in the spec of the backend.")
+  "Server state: `unknown', `ready', `sleeping', `loading', `down',
+`unauthorized', `unsupported' or `error'.")
 (defvar ecoin-llama--props nil "Plist parsed from the last /props answer.")
 (defvar ecoin-llama--last-ok nil "`float-time' of the last successful contact.")
 (defvar ecoin-llama--last-error nil "Text of the last failure.")
@@ -302,20 +303,21 @@ a /props that answers while /infill keeps failing cannot reset them."
   (setq ecoin-llama--state state)
   (when (and message (not (equal (cons state message) ecoin-llama--announced)))
     (setq ecoin-llama--announced (cons state message))
-    (message "%s" message))
+    (ecoin--message "%s" message))
   (force-mode-line-update t))
 
 (defun ecoin-llama--note-success ()
   "The server completed a request: it is ready, and past failures are over."
   (setq ecoin-llama--backoff nil
-        ecoin-llama--announced nil)
+        ecoin-llama--announced nil
+        ecoin-llama--last-error nil)
   (ecoin-llama--set-state 'ready))
 
 (defun ecoin-llama--note-once (key message)
   "Show MESSAGE the first time KEY is seen this session."
   (unless (memq key ecoin-llama--noted)
     (push key ecoin-llama--noted)
-    (message "%s" message)))
+    (ecoin--message "%s" message)))
 
 (defun ecoin-llama--config-error (text)
   "Report the configuration problem TEXT once; it clears when the config is fixed."
@@ -324,7 +326,7 @@ a /props that answers while /infill keeps failing cannot reset them."
         ecoin-llama--last-error text)
   (unless (equal ecoin-llama--announced (cons 'error text))
     (setq ecoin-llama--announced (cons 'error text))
-    (message "%s" text))
+    (ecoin--message "%s" text))
   (force-mode-line-update t))
 
 (defun ecoin-llama--clear-failure ()
@@ -557,7 +559,7 @@ Emacs 28 and 29, and concatenating that would make the request multibyte."
     (ecoin-llama--http-dispose conn)
     (condition-case err
         (funcall (ecoin-llama--conn-callback conn) result)
-      (error (ecoin--log "http callback: %s" (car err))))))
+      (error (ecoin--log "http callback: %s" (ecoin--error-text err))))))
 
 (defun ecoin-llama--decode-chunked (bytes)
   "Return the body of the chunked BYTES, or nil if the last chunk is missing."
@@ -658,6 +660,25 @@ once, unless the returned connection is cancelled."
   (when (eq job ecoin-llama--inflight) (setq ecoin-llama--inflight nil))
   (when ecoin-llama--queued (ecoin-llama--arm-retry)))
 
+(defun ecoin-llama--fail (job reason)
+  "Finish JOB and, unless it was cancelled, tell its callback once why: REASON."
+  (let ((callback (ecoin-llama--job-callback job)))
+    (setf (ecoin-llama--job-callback job) nil)
+    (ecoin-llama--finish job)
+    (when callback
+      (ecoin-llama--call-with-items callback nil reason))))
+
+(defmacro ecoin-llama--ending-on-error (job &rest body)
+  "Run BODY; if it signals, log the error and fail JOB, which would stay stuck."
+  (declare (indent 1) (debug t))
+  (let ((err (make-symbol "err"))
+        (text (make-symbol "text")))
+    `(condition-case ,err
+         (progn ,@body)
+       (error (let ((,text (ecoin--error-text ,err)))
+                (ecoin--log "request: %s" ,text)
+                (ecoin-llama--fail ,job ,text))))))
+
 (defun ecoin-llama--arm-retry ()
   "Make sure the queued job is looked at again soon, without an idle timer."
   (unless ecoin-llama--retry-timer
@@ -724,7 +745,7 @@ once, unless the returned connection is cancelled."
     (ecoin-llama--finish job))
    ;; A job that waited out a failure must not probe before the backoff ends.
    ((and (not (ecoin-llama--job-manual job)) (ecoin-llama--in-backoff-p))
-    (setf (ecoin-llama--job-done job) t))
+    (ecoin-llama--fail job ecoin-llama--last-error))
    (t
     (setq ecoin-llama--inflight job)
     (if (ecoin-llama--needs-probe-p)
@@ -738,38 +759,45 @@ once, unless the returned connection is cancelled."
   (let ((msg (plist-get (plist-get body :error) :message)))
     (if (stringp msg) (truncate-string-to-width msg 200 nil nil "...") "")))
 
+(defun ecoin-llama--context-exceeded (job)
+  "Handle a \"context exceeded\" answer to JOB's request; return the reason."
+  (ecoin-llama--note-success)
+  ;; Only extra context can be shrunk; the prefix and suffix are capped.
+  (when (and job (> (length (ecoin-llama--job-extra job)) 0))
+    (cl-incf ecoin-llama--halvings))
+  (let* ((halved (> ecoin-llama--halvings 0))
+         (text (if halved
+                   "llama server ran out of context; halving the extra context"
+                 "llama server ran out of context; no completion")))
+    (ecoin-llama--note-once (if halved 'context-halved 'context) text)
+    text))
+
 (defun ecoin-llama--http-failure (status body &optional job)
-  "Update the state for an unsuccessful STATUS with parsed BODY of JOB's request."
+  "Update the state for an unsuccessful STATUS with parsed BODY of JOB's request.
+Return the reason, plain text."
   (let ((msg (ecoin-llama--error-message body)))
-    (pcase status
-      (501 (ecoin-llama--set-state
-            'unsupported
-            (format "ecoin: model at %s has no FIM tokens; load a FIM model or set `ecoin-backend'"
-                    ecoin-llama-url)))
-      (401 (ecoin-llama--set-state
-            'unauthorized
-            "ecoin: llama server rejected the API key; check `ecoin-llama-api-key'"))
-      (503 (ecoin-llama--set-state
-            'loading "ecoin: llama server is loading a model"))
-      ((and 500 (guard (string-match-p "Context size has been exceeded" msg)))
-       (ecoin-llama--note-success)
-       ;; Only extra context can be shrunk; the prefix and suffix are capped.
-       (when (and job (> (length (ecoin-llama--job-extra job)) 0))
-         (cl-incf ecoin-llama--halvings))
-       (if (> ecoin-llama--halvings 0)
-           (ecoin-llama--note-once
-            'context-halved
-            "ecoin: llama server ran out of context; halving the extra context")
-         (ecoin-llama--note-once
-          'context "ecoin: llama server ran out of context; no completion")))
-      (_ (ecoin-llama--set-state
-          'error (format "ecoin: llama server answered %d%s" status
-                         (if (string-empty-p msg) "" (concat ": " msg))))))))
+    (if (and (eql status 500)
+             (string-match-p "Context size has been exceeded" msg))
+        (ecoin-llama--context-exceeded job)
+      (pcase status
+        (501 (ecoin-llama--set-state
+              'unsupported
+              (format "model at %s has no FIM tokens; load a FIM model or set `ecoin-backend'"
+                      ecoin-llama-url)))
+        (401 (ecoin-llama--set-state
+              'unauthorized
+              "llama server rejected the API key; check `ecoin-llama-api-key'"))
+        (503 (ecoin-llama--set-state
+              'loading "llama server is loading a model"))
+        (_ (ecoin-llama--set-state
+            'error (format "llama server answered %d%s" status
+                           (if (string-empty-p msg) "" (concat ": " msg))))))
+      ecoin-llama--last-error)))
 
 (defun ecoin-llama--down ()
   "Record that the server cannot be reached."
   (ecoin-llama--set-state
-   'down (format "ecoin: llama server unreachable at %s" ecoin-llama-url)))
+   'down (format "llama server unreachable at %s" ecoin-llama-url)))
 
 (defun ecoin-llama--props-path ()
   "The path to probe: /props, for the configured model if there is one."
@@ -782,6 +810,7 @@ once, unless the returned connection is cancelled."
 (defconst ecoin-llama--router-not-loaded "model is not loaded")
 (defconst ecoin-llama--router-not-found-regexp "\\`model '.*' not found\\'")
 (defconst ecoin-llama--router-role "router")
+(defconst ecoin-llama--loading-format "loading %s on the llama server...")
 
 (defun ecoin-llama--probe-router-answer (status body)
   "Classify a router's 400 for the set model: `not-loaded', `not-found' or nil."
@@ -791,53 +820,60 @@ once, unless the returned connection is cancelled."
             ((string-match-p ecoin-llama--router-not-found-regexp msg)
              'not-found)))))
 
+(defun ecoin-llama--on-props (job result next)
+  "Handle RESULT of JOB's /props request; call NEXT with JOB if it may go on."
+  (setf (ecoin-llama--job-conn job) nil)
+  (let* ((status (plist-get result :status))
+         (router (ecoin-llama--probe-router-answer
+                  status (plist-get result :body))))
+    (cond
+     ((null status)
+      (ecoin-llama--down)
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     ((eq router 'not-loaded)
+      (ecoin-llama--set-state
+       'sleeping (format ecoin-llama--loading-format ecoin-llama-model))
+      ;; Only a user's request may make the router load the model.
+      (if (ecoin-llama--job-callback job)
+          (funcall next job)
+        (ecoin-llama--finish job)))
+     ((eq router 'not-found)
+      (ecoin-llama--set-state
+       'error (format "llama server has no model %s; check `ecoin-llama-model'"
+                      ecoin-llama-model))
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     ((/= status 200)
+      (ecoin-llama--fail
+       job (ecoin-llama--http-failure status (plist-get result :body))))
+     ((and (null ecoin-llama-model)
+           (equal (plist-get (plist-get result :body) :role)
+                  ecoin-llama--router-role))
+      (ecoin-llama--set-state
+       'error (format "%s is a llama.cpp router; set `ecoin-llama-model'"
+                      ecoin-llama-url))
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     (t
+      (let ((props (plist-get result :body)))
+        (setq ecoin-llama--props props)
+        (ecoin-llama--set-state
+         (if (plist-get props :is_sleeping) 'sleeping 'ready)))
+      ;; A background request must not wake a server that went to sleep.
+      (if (or (ecoin-llama--job-callback job)
+              (and (ecoin-llama--background-job-p job)
+                   (eq ecoin-llama--state 'ready)))
+          (funcall next job)
+        (ecoin-llama--finish job))))))
+
 (defun ecoin-llama--probe (job next)
   "GET /props for JOB, then call NEXT with JOB if the server answers."
-  (setf (ecoin-llama--job-conn job)
-        (ecoin-llama--http
-         (ecoin-llama--job-target job) "GET" (ecoin-llama--props-path) nil
-         ecoin-llama-request-timeout
-         (lambda (result)
-           (setf (ecoin-llama--job-conn job) nil)
-           (let* ((status (plist-get result :status))
-                  (router (ecoin-llama--probe-router-answer
-                           status (plist-get result :body))))
-             (cond
-              ((null status) (ecoin-llama--down) (ecoin-llama--finish job))
-              ((eq router 'not-loaded)
-               (ecoin-llama--set-state
-                'sleeping (format "ecoin: loading %s on the llama server..."
-                                  ecoin-llama-model))
-               ;; Only a user's request may make the router load the model.
-               (if (ecoin-llama--job-callback job)
-                   (funcall next job)
-                 (ecoin-llama--finish job)))
-              ((eq router 'not-found)
-               (ecoin-llama--set-state
-                'error (format "ecoin: llama server has no model %s; check `ecoin-llama-model'"
-                               ecoin-llama-model))
-               (ecoin-llama--finish job))
-              ((/= status 200)
-               (ecoin-llama--http-failure status (plist-get result :body))
-               (ecoin-llama--finish job))
-              ((and (null ecoin-llama-model)
-                    (equal (plist-get (plist-get result :body) :role)
-                           ecoin-llama--router-role))
-               (ecoin-llama--set-state
-                'error (format "ecoin: %s is a llama.cpp router; set `ecoin-llama-model'"
-                               ecoin-llama-url))
-               (ecoin-llama--finish job))
-              (t
-               (let ((props (plist-get result :body)))
-                 (setq ecoin-llama--props props)
-                 (ecoin-llama--set-state
-                  (if (plist-get props :is_sleeping) 'sleeping 'ready)))
-               ;; A background request must not wake a server that went to sleep.
-               (if (or (ecoin-llama--job-callback job)
-                       (and (ecoin-llama--background-job-p job)
-                            (eq ecoin-llama--state 'ready)))
-                   (funcall next job)
-                 (ecoin-llama--finish job)))))))))
+  (ecoin-llama--ending-on-error job
+    (setf (ecoin-llama--job-conn job)
+          (ecoin-llama--http
+           (ecoin-llama--job-target job) "GET" (ecoin-llama--props-path) nil
+           ecoin-llama-request-timeout
+           (lambda (result)
+             (ecoin-llama--ending-on-error job
+               (ecoin-llama--on-props job result next)))))))
 
 (defun ecoin-llama--alternatives (job)
   "Number of completions to ask for in JOB."
@@ -903,26 +939,39 @@ once, unless the returned connection is cancelled."
              do (setq extra (append extra (list key value))))
     (append body extra)))
 
+(defun ecoin-llama--timeout (job)
+  "Seconds JOB's /infill request may take."
+  (if (ecoin-llama--job-waking job)
+      ecoin-llama-wake-timeout
+    ecoin-llama-request-timeout))
+
 (defun ecoin-llama--send (job)
   "Send JOB's completion request."
-  (let ((wake (eq ecoin-llama--state 'sleeping))
-        (extra (ecoin-llama--ring-extra (ecoin-llama--job-ring job))))
-    ;; The key of the answer is the extra context that was really sent.
-    (setf (ecoin-llama--job-extra job) (car extra)
-          (ecoin-llama--job-sent job) (float-time)
-          ecoin-llama--warmed (cdr extra))
-    (when (ecoin-llama--job-ctx job)
-      (setf (ecoin-llama--job-ctx job)
-            (ecoin-llama--ctx-with-id (ecoin-llama--job-ctx job) (cdr extra))))
-    (when wake
-      (setf (ecoin-llama--job-waking job) t)
-      (ecoin-llama--set-state 'sleeping "ecoin: waking llama server..."))
-    (setf (ecoin-llama--job-conn job)
-          (ecoin-llama--http
-           (ecoin-llama--job-target job) "POST" ecoin-llama--path-infill
-           (ecoin-llama--request-body job)
-           (if wake ecoin-llama-wake-timeout ecoin-llama-request-timeout)
-           (lambda (result) (ecoin-llama--on-infill job result))))))
+  (ecoin-llama--ending-on-error job
+    (let ((wake (eq ecoin-llama--state 'sleeping))
+          (extra (ecoin-llama--ring-extra (ecoin-llama--job-ring job))))
+      ;; The key of the answer is the extra context that was really sent.
+      (setf (ecoin-llama--job-extra job) (car extra)
+            (ecoin-llama--job-sent job) (float-time)
+            ecoin-llama--warmed (cdr extra))
+      (when (ecoin-llama--job-ctx job)
+        (setf (ecoin-llama--job-ctx job)
+              (ecoin-llama--ctx-with-id (ecoin-llama--job-ctx job) (cdr extra))))
+      (when wake
+        (setf (ecoin-llama--job-waking job) t)
+        ;; Loading a router's model was just announced; say it once.
+        (unless (equal ecoin-llama--announced
+                       (cons 'sleeping (format ecoin-llama--loading-format
+                                               ecoin-llama-model)))
+          (ecoin-llama--set-state 'sleeping "waking llama server...")))
+      (setf (ecoin-llama--job-conn job)
+            (ecoin-llama--http
+             (ecoin-llama--job-target job) "POST" ecoin-llama--path-infill
+             (ecoin-llama--request-body job)
+             (ecoin-llama--timeout job)
+             (lambda (result)
+               (ecoin-llama--ending-on-error job
+                 (ecoin-llama--on-infill job result))))))))
 
 (defun ecoin-llama--on-infill (job result)
   "Handle RESULT of JOB's /infill request."
@@ -933,26 +982,38 @@ once, unless the returned connection is cancelled."
      ((eq error 'timeout)
       ;; A slow answer is not proof of a dead server; ask /props.
       (ecoin-llama--probe job #'ecoin-llama--after-timeout))
-     (error (ecoin-llama--down) (ecoin-llama--finish job))
+     (error
+      (ecoin-llama--down)
+      (ecoin-llama--fail job ecoin-llama--last-error))
      ((= status 200)
       (ecoin-llama--note-success)
       (if (ecoin-llama--job-warmup job)
           (ecoin-llama--note-warmup job)
         (ecoin-llama--deliver job (plist-get result :body)))
       (ecoin-llama--finish job))
-     (t (ecoin-llama--http-failure status (plist-get result :body) job)
-        (ecoin-llama--finish job)))))
+     (t (ecoin-llama--fail
+         job (ecoin-llama--http-failure status (plist-get result :body) job))))))
 
 (defun ecoin-llama--after-timeout (job)
   "The server answered /props after JOB's request timed out."
-  (if (and (eq ecoin-llama--state 'sleeping)
-           (not (ecoin-llama--job-waking job))
-           (not (ecoin-llama--background-job-p job)))
-      (ecoin-llama--send job)
+  (cond
+   ((ecoin-llama--background-job-p job)
     (when (eq ecoin-llama--state 'sleeping)
-      (ecoin-llama--set-state
-       'error "ecoin: llama server did not wake up in time"))
-    (ecoin-llama--finish job)))
+      (ecoin-llama--set-state 'error "llama server did not wake up in time"))
+    (ecoin-llama--finish job))
+   ((eq ecoin-llama--state 'sleeping)
+    (if (not (ecoin-llama--job-waking job))
+        (ecoin-llama--send job)
+      (ecoin-llama--set-state 'error "llama server did not wake up in time")
+      (ecoin-llama--fail job ecoin-llama--last-error)))
+   (t
+    (let ((seconds (ecoin-llama--timeout job)))
+      (setq ecoin-llama--last-error (format "no completion within %s s" seconds))
+      (ecoin-llama--note-once
+       'slow
+       (format "llama server did not answer within %s s; raise `ecoin-llama-request-timeout' or lower `ecoin-llama-n-prefix'"
+               seconds))
+      (ecoin-llama--fail job ecoin-llama--last-error)))))
 
 (defun ecoin-llama--contents (body)
   "The completion strings in the parsed /infill answer BODY."
@@ -997,13 +1058,12 @@ once, unless the returned connection is cancelled."
          (seq-filter (lambda (c) (string-match-p "[^ \t\n]" c))
                      (ecoin-llama--contents body))
        (ecoin-llama--contents body)))
-    (when (and callback (buffer-live-p buffer))
+    (when (and callback
+               (ecoin--unchanged-p buffer (ecoin-llama--job-point job)
+                                   (ecoin-llama--job-tick job)))
       (with-current-buffer buffer
-        (when (and (= (point) (ecoin-llama--job-point job))
-                   (= (buffer-chars-modified-tick) (ecoin-llama--job-tick job)))
-          (condition-case err
-              (funcall callback (ecoin-llama--items (ecoin-llama--contents body)))
-            (error (ecoin--log "deliver: %s" (car err)))))))))
+        (ecoin-llama--call-with-items
+         callback (ecoin-llama--items (ecoin-llama--contents body)))))))
 
 ;;;; Context
 
@@ -1059,11 +1119,13 @@ Keys: :prefix :middle :suffix :n-indent :text-before :text-after."
         (when (and (> (length below) 0)
                    (not (string-suffix-p "\n" below)))
           (setq below (concat below "\n")))
-        (list :prefix (ecoin-llama--cut-top above ecoin-llama-max-prefix-chars)
-              :middle (if blank "" text-before)
-              :suffix (concat text-after "\n"
-                              (ecoin-llama--cut-bottom
-                               below ecoin-llama-max-suffix-chars))
+        (list :prefix (ecoin--json-safe
+                       (ecoin-llama--cut-top above ecoin-llama-max-prefix-chars))
+              :middle (if blank "" (ecoin--json-safe text-before))
+              :suffix (ecoin--json-safe
+                       (concat text-after "\n"
+                               (ecoin-llama--cut-bottom
+                                below ecoin-llama-max-suffix-chars)))
               :n-indent (if blank 0
                           (string-match "\\`[ \t]*" line)
                           (match-end 0))
@@ -1371,23 +1433,21 @@ Exact key first, then typed-through reuse."
           (ecoin-llama--stat-count 'typed)
           (list items))))))
 
-(defun ecoin-llama--call-with-items (callback items)
-  "Call CALLBACK with ITEMS; log instead of signalling."
+(defun ecoin-llama--call-with-items (callback items &optional reason)
+  "Call CALLBACK with ITEMS and any REASON; log instead of signalling."
   (condition-case err
-      (funcall callback items)
-    (error (ecoin--log "deliver: %s" (car err)))))
+      (apply callback items (and reason (list reason)))
+    (error (ecoin--log "deliver: %s" (ecoin--error-text err)))))
 
 (defun ecoin-llama--serve-from-cache (job)
   "Answer JOB from the cache if its buffer is unchanged; non-nil if it did."
   (let ((buffer (ecoin-llama--job-buffer job)))
-    (when (buffer-live-p buffer)
+    (when (ecoin--unchanged-p buffer (ecoin-llama--job-point job)
+                              (ecoin-llama--job-tick job))
       (with-current-buffer buffer
-        (when (and (= (point) (ecoin-llama--job-point job))
-                   (= (buffer-chars-modified-tick) (ecoin-llama--job-tick job)))
-          (when-let* ((hit (ecoin-llama--cache-lookup (ecoin-llama--job-ctx job))))
-            (ecoin-llama--call-with-items (ecoin-llama--job-callback job)
-                                          (car hit))
-            t))))))
+        (when-let* ((hit (ecoin-llama--cache-lookup (ecoin-llama--job-ctx job))))
+          (ecoin-llama--call-with-items (ecoin-llama--job-callback job) (car hit))
+          t)))))
 
 ;;;; Background requests
 
@@ -2126,7 +2186,7 @@ Sends nothing.  Changed settings are noticed here, since that needs no network."
 (cl-defmethod ecoin-backend-restart ((_backend (eql 'llama)))
   "Forget the server state and backoff; the next request probes again."
   (ecoin-llama--reset t)
-  (message "ecoin: llama state reset"))
+  (ecoin--message "llama state reset"))
 
 (defun ecoin-llama--ring-status ()
   "Describe the ring of the current buffer's project."
