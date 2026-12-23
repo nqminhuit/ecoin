@@ -456,7 +456,9 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
     ;; Only now: a failed `didOpen' has to be sent again.
     (setq ecoin-copilot--document (cons (current-buffer) uri)
           ecoin-copilot--synced-text text
-          ecoin-copilot--synced-tick (buffer-chars-modified-tick))))
+          ecoin-copilot--synced-tick (buffer-chars-modified-tick))
+    ;; A mode change wipes this state, so close the document while it is still known.
+    (add-hook 'change-major-mode-hook #'ecoin-copilot--close nil t)))
 
 (defun ecoin-copilot--change (uri)
   "Send what changed in the current buffer, opened as URI, since the last sync."
