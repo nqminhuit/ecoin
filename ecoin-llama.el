@@ -194,6 +194,7 @@ Lower than for a user request because a prefetch holds the single flight."
 (defvar ecoin-llama--config-failed nil "Non-nil while the state is a config error.")
 (defvar ecoin-llama--last-key nil "Last resolved API key, to notice changes.")
 (defvar ecoin-llama--last-model nil "Last `ecoin-llama-model', to notice changes.")
+(defvar ecoin-llama--last-url nil "Last `ecoin-llama-url', to notice changes.")
 (defvar ecoin-llama--key-file-cache nil "(FILE MTIME . KEY) of the last key file read.")
 (defvar ecoin-llama--inflight nil "The `ecoin-llama--job' being served.")
 (defvar ecoin-llama--queued nil "The newest job waiting for the one in flight.")
@@ -231,15 +232,12 @@ Lower than for a user request because a prefetch holds the single flight."
   sent                                  ; `float-time' of the send
   waited)                               ; queued behind another request
 
-(defun ecoin-llama--reset (&optional keep-warned)
-  "Forget the server state, backoff and requests; keep the warning if KEEP-WARNED."
+(defun ecoin-llama--reset-server ()
+  "Forget what belongs to the server: requests, state, errors and cached answers."
   (when ecoin-llama--inflight (ecoin-llama--abort ecoin-llama--inflight))
   (when ecoin-llama--queued (setf (ecoin-llama--job-done ecoin-llama--queued) t))
   (when ecoin-llama--retry-timer (cancel-timer ecoin-llama--retry-timer))
   (when ecoin-llama--prefetch-timer (cancel-timer ecoin-llama--prefetch-timer))
-  (when ecoin-llama--ring-timer (cancel-timer ecoin-llama--ring-timer))
-  (when ecoin-llama--switch-timer (cancel-timer ecoin-llama--switch-timer))
-  (clrhash ecoin-llama--rings)
   (ecoin-llama--cache-clear)
   (setq ecoin-llama--state 'unknown
         ecoin-llama--props nil
@@ -256,19 +254,30 @@ Lower than for a user request because a prefetch holds the single flight."
         ecoin-llama--queued nil
         ecoin-llama--retry-timer nil
         ecoin-llama--prefetch-timer nil
-        ecoin-llama--ring-timer nil
-        ecoin-llama--switch-timer nil
         ecoin-llama--halvings 0
-        ecoin-llama--prev-buffer nil
-        ecoin-llama--kill-source nil
-        ecoin-llama--seen-kill nil
-        ecoin-llama--last-ring nil
         ecoin-llama--warmed nil
         ecoin-llama--last-warmup nil
-        ecoin-llama--last-activity nil
         ecoin-llama--last-timings nil)
-  (unless keep-warned (setq ecoin-llama--warned-loopback nil))
   (force-mode-line-update t))
+
+(defun ecoin-llama--reset (&optional keep-warned)
+  "Forget server and editor state; keep the loopback warning if KEEP-WARNED."
+  (ecoin-llama--reset-server)
+  (when ecoin-llama--ring-timer (cancel-timer ecoin-llama--ring-timer))
+  (when ecoin-llama--switch-timer (cancel-timer ecoin-llama--switch-timer))
+  (clrhash ecoin-llama--rings)
+  (setq ecoin-llama--ring-timer nil
+        ecoin-llama--switch-timer nil
+        ecoin-llama--prev-buffer nil
+        ecoin-llama--kill-source nil
+        ecoin-llama--kill-head nil
+        ecoin-llama--seen-kill nil
+        ecoin-llama--last-ring nil
+        ecoin-llama--last-activity nil)
+  ;; The URL goes with the warning, so a restart still notices a new host.
+  (unless keep-warned
+    (setq ecoin-llama--warned-loopback nil
+          ecoin-llama--last-url nil)))
 
 (defun ecoin-llama--in-backoff-p ()
   "Non-nil while no automatic request may be sent."
@@ -357,6 +366,13 @@ a /props that answers while /infill keeps failing cannot reset them."
                           (buffer-string))))))
     (cddr ecoin-llama--key-file-cache)))
 
+(defun ecoin-llama--file-name-like-p (string)
+  "Non-nil if STRING is meant as a file name rather than as a key."
+  (or (string-prefix-p "~/" string)
+      (and (string-prefix-p "/" string)
+           (let ((dir (file-name-directory string)))
+             (and (not (equal dir "/")) (file-directory-p dir))))))
+
 (defun ecoin-llama--api-key ()
   "Return the trimmed API key, or nil for none.  Never include it in messages."
   (let* ((setting ecoin-llama-api-key)
@@ -366,53 +382,61 @@ a /props that answers while /infill keeps failing cannot reset them."
                      ;; Not against `default-directory': in a TRAMP buffer that
                      ;; would stat a remote host on every request.
                      (let ((file (expand-file-name setting "~/")))
-                       (if (and (file-readable-p file)
-                                (not (file-directory-p file)))
-                           (ecoin-llama--key-from-file file)
-                         setting)))
-                    (t (user-error "ecoin: ecoin-llama-api-key is invalid")))))
+                       (cond ((and (file-readable-p file)
+                                   (not (file-directory-p file)))
+                              (ecoin-llama--key-from-file file))
+                             ((ecoin-llama--file-name-like-p setting)
+                              (user-error
+                               "the file named by `ecoin-llama-api-key' is not readable"))
+                             (t setting))))
+                    (t (user-error "ecoin-llama-api-key is invalid")))))
     (when raw
       (unless (stringp raw)
-        (user-error "ecoin: ecoin-llama-api-key must give a string"))
+        (user-error "ecoin-llama-api-key must give a string"))
       (let ((key (string-trim raw)))
         ;; Anything but printable ASCII would corrupt or split the header.
         (when (string-match-p "[^ -~]" key)
           (user-error
-           "ecoin: the llama API key must be printable ASCII on one line"))
+           "the llama API key must be printable ASCII on one line"))
         (unless (string-empty-p key) key)))))
 
-(defun ecoin-llama--sync-model ()
-  "Reset the server state if `ecoin-llama-model' changed; signal if it is invalid.
-Cached completions, the warm-up and /props belong to the previous model."
-  (let ((model ecoin-llama-model))
+(defun ecoin-llama--sync-settings ()
+  "Reset the server state if the model or URL changed; signal on an invalid model.
+Cached completions, the warm-up and /props belong to the previous server."
+  (let ((model ecoin-llama-model)
+        (url ecoin-llama-url))
     (when (and model (not (and (stringp model) (not (string-blank-p model)))))
-      (user-error "ecoin: ecoin-llama-model must be nil or a non-blank string"))
-    (unless (equal model ecoin-llama--last-model)
-      (ecoin-llama--reset t)
-      (setq ecoin-llama--last-model model))))
+      (user-error "ecoin-llama-model must be nil or a non-blank string"))
+    (let ((moved (and ecoin-llama--last-url
+                      (not (equal url ecoin-llama--last-url)))))
+      (when (or moved (not (equal model ecoin-llama--last-model)))
+        (ecoin-llama--reset-server))
+      (when moved (setq ecoin-llama--warned-loopback nil))
+      (setq ecoin-llama--last-model model
+            ecoin-llama--last-url url))))
 
 (defun ecoin-llama--target ()
   "Return the `ecoin-llama--target' for the current settings.
 Signal a `user-error' when the URL, the key or the model cannot be used."
   (let ((url ecoin-llama-url))
     (unless (and (stringp url) (string-match ecoin-llama--url-regexp url))
-      (user-error "ecoin: ecoin-llama-url is not a valid http URL"))
+      (user-error "ecoin-llama-url is not a valid http URL"))
     (when (equal (match-string 1 url) "https")
-      (user-error "ecoin: https is not supported; use an http ecoin-llama-url"))
+      (user-error "https is not supported; use an http ecoin-llama-url"))
     (let* ((raw-host (match-string 2 url))
            (bracketed (string-prefix-p "[" raw-host))
            (host (if bracketed (substring raw-host 1 -1) raw-host))
            (port (if-let* ((p (match-string 3 url))) (string-to-number p) 80))
            (base (string-trim-right (or (match-string 4 url) "") "/+"))
            ;; Before the key: a reset forgets `ecoin-llama--last-key'.
-           (_ (ecoin-llama--sync-model))
+           (_ (ecoin-llama--sync-settings))
            (key (ecoin-llama--api-key)))
       (when (and ecoin-llama-warn-non-loopback
                  (not ecoin-llama--warned-loopback)
                  (not (ecoin-llama--loopback-p host)))
         (setq ecoin-llama--warned-loopback t)
-        (message "ecoin: %s is not a loopback address; code goes there over plain HTTP"
-                 host))
+        (ecoin--message "%s is not a loopback address; code goes there over plain HTTP"
+                        host))
       (unless (equal key ecoin-llama--last-key)
         (when (eq ecoin-llama--state 'unauthorized) (ecoin-llama--clear-failure))
         (setq ecoin-llama--last-key key))
@@ -1397,7 +1421,7 @@ it would only hold the single flight."
                         (ecoin-llama--ctx-with-id
                          (ecoin-llama--context (ecoin--overlay-ghost)) nil)))
         (when-let* ((target (condition-case nil (ecoin-llama--target)
-                              (user-error nil))))
+                              (error nil))))
           (ecoin-llama--start
            (ecoin-llama--make-job :buffer buffer :point (point)
                                   :tick (buffer-chars-modified-tick)
@@ -1908,7 +1932,7 @@ also evicts from the queue."
   "Send the warm-up with RING's extra, unless the server already has it."
   (unless (equal (cdr (ecoin-llama--ring-extra ring)) ecoin-llama--warmed)
     (when-let* ((target (condition-case nil (ecoin-llama--target)
-                          (user-error nil))))
+                          (error nil))))
       (ecoin-llama--start
        (ecoin-llama--make-job :warmup t :ring ring :target target)))))
 
@@ -1960,17 +1984,18 @@ probes, since the ring has no business waking a sleeping model."
   "Return the target; on a config error signal if MANUAL, else report once."
   (condition-case err
       (ecoin-llama--target)
-    (user-error
-     (if manual
-         (signal (car err) (cdr err))
-       (ecoin-llama--config-error (cadr err))
+    ;; A key function may signal anything.
+    (error
+     (let ((text (ecoin--error-text err)))
+       (when manual (user-error "%s" text))
+       (ecoin-llama--config-error text)
        nil))))
 
 (cl-defmethod ecoin-backend-request ((_backend (eql 'llama)) request callback)
   "Ask the server for completions for REQUEST; CALLBACK gets the items.
 An automatic request is answered from the cache when it can be, at once."
   ;; Before the cache lookup, which a model change must invalidate.
-  (condition-case nil (ecoin-llama--sync-model) (user-error nil))
+  (condition-case nil (ecoin-llama--sync-settings) (user-error nil))
   (ecoin-llama--note-activity)
   (let* ((manual (eq (ecoin-request-trigger request) 'manual))
          (ring (ecoin-llama--current-ring t))
@@ -1986,7 +2011,8 @@ An automatic request is answered from the cache when it can be, at once."
         (when ctx
           (if-let* ((hit (and (not manual) (ecoin-llama--cache-lookup ctx))))
               (ecoin-llama--call-with-items callback (car hit))
-            ;; Resolving the target first: a changed key or URL ends a backoff.
+            ;; Resolving the target first: a fixed config, or a new key after a 401,
+            ;; ends the backoff (a new URL or model already did, above).
             (let ((target (ecoin-llama--target-or-nil manual)))
               (when (and target (or manual (not (ecoin-llama--in-backoff-p))))
                 (let ((job (ecoin-llama--make-job
@@ -2077,11 +2103,13 @@ flight finishes the request anyway."
 
 (cl-defmethod ecoin-backend-available-p ((_backend (eql 'llama)))
   "Nil while a failure is fresh; a sleeping server counts, a request wakes it.
-Sends nothing.  A config error is rechecked here, since fixing it needs no
-network."
+Sends nothing.  Changed settings are noticed here, since that needs no network."
+  (condition-case nil (ecoin-llama--sync-settings) (user-error nil))
+  ;; Resolving the target clears these two once the config or key is fixed.
+  (when (or ecoin-llama--config-failed (eq ecoin-llama--state 'unauthorized))
+    (condition-case nil (ecoin-llama--target) (error nil)))
   (cond
-   (ecoin-llama--config-failed
-    (condition-case nil (progn (ecoin-llama--target) t) (user-error nil)))
+   (ecoin-llama--config-failed nil)
    ((memq ecoin-llama--state ecoin-llama--failure-states)
     (not (ecoin-llama--in-backoff-p)))
    (t t)))
