@@ -23,6 +23,7 @@
 
 (require 'cl-lib)
 (require 'seq)
+(require 'subr-x)
 (require 'jsonrpc)
 (require 'url-util)
 (require 'project)
@@ -30,33 +31,26 @@
 
 ;;;; Customization
 
-(defcustom ecoin-server-command '("copilot-language-server" "--stdio")
+(define-obsolete-variable-alias 'ecoin-server-command
+  'ecoin-copilot-server-command "0.3.0")
+(defcustom ecoin-copilot-server-command '("copilot-language-server" "--stdio")
   "Command (program and args) that starts the Copilot language server."
   :type '(repeat string)
   :group 'ecoin)
 
-(defcustom ecoin-purge-path-before-connect
+(define-obsolete-variable-alias 'ecoin-purge-path-before-connect
+  'ecoin-copilot-purge-path-before-connect "0.3.0")
+(defcustom ecoin-copilot-purge-path-before-connect
   (expand-file-name "github-copilot/github"
                     (or (getenv "XDG_CONFIG_HOME") "~/.config"))
-  "Path deleted just before the server starts, or nil to leave it alone.
-
-Workaround for an upstream hang.  If this path exists when
-`copilot-language-server' starts, the server answers `initialize' and
-then never replies to anything again: its main thread parks on a futex
-at zero CPU and the process has to be SIGKILLed.  Reproduced without
-Emacs on server versions 1.506.1, 1.518.3, 1.532.6, 1.543.0 and 1.544.0,
-with the path as a directory or as a plain file, empty or not.
-
-Only the state at startup matters -- the server recreates the directory
-during normal use and that does no harm until the next start, which is
-why deleting it here is enough.
-
-Deleted only when it holds no files, so if a later server version really
-does cache something there, its data is left alone."
+  "Path deleted before the server starts, which hangs if it exists; nil keeps it.
+A plain file or symlink is deleted, a directory only when it holds no files."
   :type '(choice (const :tag "Leave it alone" nil) directory)
   :group 'ecoin)
 
-(defcustom ecoin-major-mode-alist
+(define-obsolete-variable-alias 'ecoin-major-mode-alist
+  'ecoin-copilot-major-mode-alist "0.3.0")
+(defcustom ecoin-copilot-major-mode-alist
   '(("emacs-lisp" . "elisp") ("lisp-interaction" . "elisp") ("js" . "javascript")
     ("js2" . "javascript") ("rjsx" . "javascriptreact") ("tsx" . "typescriptreact")
     ("typescript-tsx" . "typescriptreact") ("c++" . "cpp") ("objc" . "objective-c")
@@ -118,7 +112,9 @@ from `didChangeStatus/v2' -- a `:result' holding the sign-in state."
 
 (defun ecoin-copilot--handle-notification (_conn method params)
   (pcase method
-    ('window/logMessage (ecoin--log "%s" (plist-get params :message)))
+    ('window/logMessage
+     (when ecoin-log-content
+       (ecoin--log "%s" (plist-get params :message))))
     ;; Both shapes describe the same condition and both are sent.  v2 is the
     ;; detailed one -- split by category, and its `auth' entry carries the
     ;; sign-in result -- so it wins, and the flat form is kept only for
@@ -162,8 +158,8 @@ from `didChangeStatus/v2' -- a `:result' holding the sign-in state."
       (setq ecoin-copilot--opened nil))))
 
 (defun ecoin-copilot--purge-stale-cache ()
-  "Delete `ecoin-purge-path-before-connect' if it exists and holds no files."
-  (when-let* ((path ecoin-purge-path-before-connect)
+  "Delete `ecoin-copilot-purge-path-before-connect' if it exists and holds no files."
+  (when-let* ((path ecoin-copilot-purge-path-before-connect)
               ((file-exists-p path)))
     ;; A symlink is unlinked rather than followed: the goal is only that the
     ;; path stop existing, and `delete-directory' on a link to a directory
@@ -181,16 +177,16 @@ The handshake is asynchronous deliberately.  It used to be a blocking
 fires while you type, so a slow or wedged server froze Emacs for the
 whole 30-second timeout on the first keystroke.  Until `ecoin-copilot--ready'
 flips, `ecoin-copilot--conn' reports no connection and callers stay quiet."
-  (unless (executable-find (car ecoin-server-command))
+  (unless (executable-find (car ecoin-copilot-server-command))
     (error "ecoin: `%s' not found; install with: npm install -g @github/copilot-language-server"
-           (car ecoin-server-command)))
+           (car ecoin-copilot-server-command)))
   (ecoin-copilot--purge-stale-cache)
   (let ((conn (make-instance
                'jsonrpc-process-connection
                :name "ecoin"
                :process (lambda ()
                           (make-process :name "ecoin-server"
-                                        :command ecoin-server-command
+                                        :command ecoin-copilot-server-command
                                         :coding 'utf-8-emacs-unix
                                         :connection-type 'pipe
                                         :noquery t
@@ -293,18 +289,22 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
           (forward-char 1)))
       (point))))
 
+(defun ecoin-copilot--file-uri (file)
+  "The file:// URI of FILE, without any remote prefix."
+  (concat "file://"
+          (if (eq system-type 'windows-nt) "/" "")
+          (url-hexify-string (file-local-name (expand-file-name file))
+                             url-path-allowed-chars)))
+
 (defun ecoin-copilot--uri ()
   (if buffer-file-name
-      (concat "file://"
-              (if (eq system-type 'windows-nt) "/" "")
-              (url-hexify-string (file-local-name (expand-file-name buffer-file-name))
-                                 url-path-allowed-chars))
+      (ecoin-copilot--file-uri buffer-file-name)
     (concat "buffer://" (url-hexify-string (buffer-name)))))
 
 (defun ecoin-copilot--language-id ()
   (let ((name (string-remove-suffix
                "-ts" (string-remove-suffix "-mode" (symbol-name major-mode)))))
-    (or (cdr (assoc name ecoin-major-mode-alist)) name)))
+    (or (cdr (assoc name ecoin-copilot-major-mode-alist)) name)))
 
 (defun ecoin-copilot--indent-width ()
   "Best guess at the indentation width for this buffer."
@@ -323,16 +323,19 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
 
 (defun ecoin-copilot--announce-workspace ()
   "Tell the server about this buffer's project root, once."
-  (when-let* ((proj (project-current))
+  ;; Looking up a remote project would run remote commands from the idle timer.
+  (when-let* (((not (file-remote-p default-directory)))
+              (proj (project-current))
               (root (project-root proj))
-              (uri (concat "file://" (url-hexify-string (file-local-name (expand-file-name root))
-                                                        url-path-allowed-chars))))
+              (uri (ecoin-copilot--file-uri root)))
     (unless (member uri ecoin-copilot--workspace-folders)
       (push uri ecoin-copilot--workspace-folders)
-      (ecoin-copilot--notify :workspace/didChangeWorkspaceFolders
-                     (list :event (list :added (vector (list :uri uri :name (file-name-nondirectory
-                                                                               (directory-file-name root))))
-                                        :removed []))))))
+      (ecoin-copilot--notify
+       :workspace/didChangeWorkspaceFolders
+       (list :event (list :added (vector (list :uri uri
+                                               :name (file-name-nondirectory
+                                                      (directory-file-name root))))
+                          :removed []))))))
 
 (defun ecoin-copilot--sync ()
   "Make sure the server has the current buffer contents."
@@ -376,7 +379,8 @@ no longer extend the buffer are dropped."
              (start (ecoin-copilot--from-lsp-position (plist-get range :start)))
              (end (ecoin-copilot--from-lsp-position (plist-get range :end)))
              (prefix (buffer-substring-no-properties (min start (point)) (point))))
-        (when (and (string-prefix-p prefix text) (> (length text) (length prefix)))
+        (when (and (string-prefix-p prefix text)
+                   (not (string-blank-p (substring text (length prefix)))))
           (push (ecoin-make-item :text (substring text (length prefix))
                                  :end (max end (point))
                                  :data (list :raw item :start (min start (point)))
