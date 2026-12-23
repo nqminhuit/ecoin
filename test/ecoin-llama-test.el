@@ -1130,6 +1130,9 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
     ;; Text after point that is not closers is never replaced.
     ("f(|) + g(x)" "doom)" "doom)" nil)
     ("(|) x" "a)" "a)" nil)
+    ;; Nor is a closer whose opener is on a line above.
+    ("f(a,\n  b=|)" "1" "1" nil)
+    ("f(\"a\n x = |\")" "one + two" "one + two" nil)
     ("f(|)" "\nfoo" nil nil))
   "(BUFFER CONTENT TEXT REPLACE) for what accepting inserts and replaces.")
 

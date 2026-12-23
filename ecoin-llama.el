@@ -1312,15 +1312,17 @@ as when FIRST is a(b) and AFTER is the auto-paired closer."
 
 (defun ecoin-llama--replaces-closers-p (before ghost after)
   "Non-nil if GHOST already carries the closers of AFTER that auto-pairing added.
-That is, BEFORE+GHOST+AFTER is unbalanced for each closer or quote in AFTER
-while BEFORE+GHOST is balanced.  AFTER must hold nothing but closers."
+That is, for each closer or quote in AFTER, BEFORE is unbalanced, BEFORE+GHOST
+is balanced and BEFORE+GHOST+AFTER is not.  AFTER must hold nothing but closers."
   (let ((chars (seq-filter (lambda (c) (or (memq c ecoin-llama--quote-chars)
                                            (rassq c ecoin-llama--bracket-pairs)))
                            (seq-uniq (string-to-list after)))))
     (and chars
          (string-match-p ecoin-llama-line-suffix-regexp after)
          (cl-every (lambda (c)
-                     (and (ecoin-llama--char-balanced-p (concat before ghost) c)
+                     ;; Balanced already: the closer belongs to a line above.
+                     (and (not (ecoin-llama--char-balanced-p before c))
+                          (ecoin-llama--char-balanced-p (concat before ghost) c)
                           (not (ecoin-llama--char-balanced-p
                                 (concat before ghost after) c))))
                    chars))))
