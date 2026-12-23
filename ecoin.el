@@ -264,11 +264,20 @@ Call it at most once, and always for a `manual' request not cancelled or stale."
 
 ;;;; Logging
 
+(defconst ecoin--log-max-chars 200000
+  "Size at which the older half of *ecoin-log* is dropped.")
+
 (defun ecoin--log (fmt &rest args)
   "Append a line to the *ecoin-log* buffer."
   (with-current-buffer (get-buffer-create "*ecoin-log*")
+    (buffer-disable-undo)
     (goto-char (point-max))
-    (insert (format-time-string "[%H:%M:%S] ") (apply #'format fmt args) "\n")))
+    (insert (format-time-string "[%H:%M:%S] ") (apply #'format fmt args) "\n")
+    (when (> (buffer-size) ecoin--log-max-chars)
+      (goto-char (- (point-max) (/ ecoin--log-max-chars 2)))
+      (forward-line 1)
+      (delete-region (point-min) (point))
+      (goto-char (point-max)))))
 
 (defun ecoin--hook (fn &rest args)
   "Call backend hook FN with ARGS; log instead of signalling.
