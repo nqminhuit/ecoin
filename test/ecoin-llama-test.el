@@ -1735,8 +1735,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
 (defun ecoin-llama-test--chunk (tag &optional lines)
   "A ring chunk of LINES (default 5) lines from the file TAG.py."
   (list :filename (format "%s.py" tag)
-        :text (concat (ecoin-llama-test--code tag (or lines 5)) "\n")
-        :time 0.0))
+        :text (concat (ecoin-llama-test--code tag (or lines 5)) "\n")))
 
 (defun ecoin-llama-test--put (ring &rest chunks)
   "Put CHUNKS straight into RING's chunks, newest last."
@@ -1884,8 +1883,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
 (ert-deftest ecoin-llama-test-serialization-order-cap-and-keys ()
   (let* ((chunks (mapcar (lambda (i)
                            (list :filename (format "f%d.py" i)
-                                 :text (concat (make-string 99 ?a) "\n")
-                                 :time 1.0))
+                                 :text (concat (make-string 99 ?a) "\n")))
                          (number-sequence 1 5)))
          (ring (ecoin-llama--make-ring :chunks chunks)))
     ;; 100 chars each: a cap of 250 keeps the two newest, oldest first.
@@ -1894,7 +1892,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (equal ["f4.py" "f5.py"]
                        (vconcat (mapcar (lambda (o) (plist-get o :filename))
                                         extra))))
-        ;; Only what the server reads: no :time.
+        ;; Only what the server reads: no other keys.
         (should (equal '(:filename :text)
                        (cl-loop for (k _) on (aref extra 0) by #'cddr
                                 collect k)))))
