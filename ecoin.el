@@ -441,6 +441,13 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
            (frame-visible-p corfu--frame))
       (and (boundp 'company-candidates) company-candidates)))
 
+(defun ecoin--folded-p ()
+  "Non-nil if point is in invisible text, other than what the ghost itself hides."
+  (and (invisible-p (point))
+       (not (and ecoin--hidden-overlay
+                 (eq ecoin--hidden-overlay
+                     (cdr (get-char-property-and-overlay (point) 'invisible)))))))
+
 (defun ecoin--quiet-p ()
   "Non-nil in situations where ghost text would be wrong or useless."
   (or (ecoin--popup-p)
@@ -449,7 +456,7 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
       executing-kbd-macro
       (bound-and-true-p so-long-minor-mode)
       (eq major-mode 'so-long-mode)
-      (invisible-p (point))))
+      (ecoin--folded-p)))
 
 (defun ecoin--may-show-p ()
   "Non-nil if ghost text may be displayed here, whatever the trigger."
