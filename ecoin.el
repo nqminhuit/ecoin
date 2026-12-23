@@ -81,9 +81,14 @@ A value equal to `ecoin-backend' is ignored."
   :type `(choice (const :tag "No fallback" nil) ,@(ecoin--backend-choices)))
 
 (defcustom ecoin-idle-delay 0.15
-  "Seconds of idle time after an edit before asking for a suggestion.
-If nil, only `ecoin-complete' asks."
+  "Seconds of idle time after an edit or cursor move before asking for one.
+If nil, only `ecoin-complete' asks.  See also `ecoin-trigger-on-move'."
   :type '(choice (const :tag "Only on request" nil) number))
+
+(defcustom ecoin-trigger-on-move t
+  "Non-nil: moving the cursor may ask for a suggestion too.
+Only backends that support it are asked."
+  :type 'boolean)
 
 (defcustom ecoin-max-chars 100000
   "Do not request suggestions in buffers larger than this many characters."
@@ -91,7 +96,6 @@ If nil, only `ecoin-complete' asks."
 
 (defcustom ecoin-disable-predicates
   (list #'minibufferp
-        (lambda () buffer-read-only)
         #'use-region-p)
   "Functions called with no arguments; if any returns non-nil, ecoin stays quiet.
 This applies to automatic requests only, not to `ecoin-complete'."
@@ -165,7 +169,8 @@ If any returns non-nil the buffer is excluded, like a match of
   "A request for suggestions at one point in one buffer."
   id buffer point tick
   trigger                               ; auto | manual | move
-  time)                                 ; `float-time' when it was made
+  time                                  ; `float-time' when it was made
+  window)                               ; selected window showing BUFFER, or nil
 
 (cl-defstruct (ecoin-item (:constructor ecoin-make-item))
   "One suggestion, already normalized for display."
@@ -457,6 +462,8 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
 (declare-function evil-insert-state-p "evil-states")
 (declare-function evil-emacs-state-p "evil-states")
 (declare-function evil-mc-has-cursors-p "evil-mc-cursor-state")
+(declare-function evil-declare-change-repeat "evil-common")
+(declare-function yas-active-snippets "yasnippet")
 
 (defun ecoin-insert-state-p ()
   "Non-nil if evil is not active in this buffer, or is in insert or emacs state."
@@ -510,6 +517,9 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
       (bound-and-true-p multiple-cursors-mode)
       (and (fboundp 'evil-mc-has-cursors-p) (evil-mc-has-cursors-p))
       executing-kbd-macro
+      ;; A replayed macro or `.' has no ghost to accept.
+      defining-kbd-macro
+      (bound-and-true-p isearch-mode)
       (bound-and-true-p so-long-minor-mode)
       (eq major-mode 'so-long-mode)
       (ecoin--folded-p)))
@@ -524,6 +534,7 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
 (defun ecoin--allowed-p ()
   "Non-nil if an automatic request may be made now."
   (and ecoin-mode
+       (not buffer-read-only)
        (<= (buffer-size) ecoin-max-chars)
        (ecoin--may-show-p)
        (not (cl-some (lambda (fn) (and (functionp fn) (funcall fn)))
@@ -616,7 +627,9 @@ TRIGGER is `auto', `manual' or `move'."
                                          :point (point)
                                          :tick (buffer-chars-modified-tick)
                                          :trigger trigger
-                                         :time (float-time))))
+                                         :time (float-time)
+                                         :window (and (eq (window-buffer) (current-buffer))
+                                                      (selected-window)))))
           (cl-pushnew backend ecoin--served-by)
           ;; The callback may run before the backend returns its handle, in
           ;; which case there is nothing left to cancel.
@@ -634,8 +647,12 @@ TRIGGER is `auto', `manual' or `move'."
 (defun ecoin--deliver (backend req items &optional reason)
   "Show ITEMS from BACKEND for REQ, unless the world moved on meanwhile.
 REASON says why there are none; only a `manual' request reports the outcome."
-  (let ((buf (ecoin-request-buffer req)))
+  (let ((buf (ecoin-request-buffer req))
+        (window (ecoin-request-window req)))
     (when (and (= (ecoin-request-id req) ecoin--request-counter)
+               (or (not window)
+                   (and (eq window (selected-window))
+                        (eq (window-buffer window) buf)))
                (ecoin--unchanged-p buf (ecoin-request-point req) (ecoin-request-tick req)))
       (with-current-buffer buf
         (when ecoin-mode
@@ -739,7 +756,11 @@ REASON says why there are none; only a `manual' request reports the outcome."
     ;; A `keymap' property at point outranks evil's and corfu's maps whatever
     ;; their load order.
     (overlay-put kov 'keymap ecoin-completion-map)
-    (overlay-put kov 'priority ecoin--keymap-priority)
+    ;; Inside a snippet field, TAB must still reach yasnippet.
+    (overlay-put kov 'priority
+                 (if (and (fboundp 'yas-active-snippets) (yas-active-snippets))
+                     (1- (or (bound-and-true-p yas-overlay-priority) 100))
+                   ecoin--keymap-priority))
     (setq ecoin--overlay ov
           ecoin--keymap-overlay kov
           ecoin--overlay-active t)))
@@ -927,6 +948,11 @@ KIND is `full', `word' or `line', for the statistics."
       (memq this-command ecoin--prefix-commands)
       (memq this-original-command ecoin--prefix-commands)))
 
+;; So that evil's `.' repeats the accepted text rather than the key.
+(with-eval-after-load 'evil
+  (dolist (command '(ecoin-accept ecoin-accept-word ecoin-accept-line))
+    (evil-declare-change-repeat command)))
+
 ;;;; Triggering
 
 (defun ecoin--cancel-timer ()
@@ -951,7 +977,8 @@ Motion computed with the ghost on screen lands in the wrong column."
   (let* ((changed (not (eq ecoin--last-tick (buffer-chars-modified-tick))))
          (moved (not (eql ecoin--last-point (point))))
          (trigger (cond (changed 'auto)
-                        ((and moved (ecoin--trigger-on-move-p)) 'move))))
+                        ((and moved ecoin-trigger-on-move (ecoin--trigger-on-move-p))
+                         'move))))
     (setq ecoin--last-tick (buffer-chars-modified-tick)
           ecoin--last-point (point))
     (cond
@@ -972,6 +999,15 @@ Motion computed with the ghost on screen lands in the wrong column."
   "Hide the ghost and forget the request in flight."
   (ecoin--cancel-timer)
   (ecoin--cancel-pending)
+  (ecoin--clear-overlay))
+
+(defun ecoin--on-completion-in-region ()
+  "Hide the ghost when a completion popup opens."
+  (when completion-in-region-mode
+    (ecoin--clear-overlay)))
+
+(defun ecoin--on-company-start (_manual)
+  "Hide the ghost when company opens its popup."
   (ecoin--clear-overlay))
 
 ;;;; Commands that dispatch to the backend
@@ -1032,16 +1068,18 @@ Motion computed with the ghost on screen lands in the wrong column."
         (add-hook 'pre-command-hook #'ecoin--pre-command nil t)
         (add-hook 'post-command-hook #'ecoin--post-command nil t)
         (add-hook 'window-selection-change-functions #'ecoin--on-window-change nil t)
+        (add-hook 'completion-in-region-mode-hook #'ecoin--on-completion-in-region nil t)
+        (add-hook 'company-completion-started-hook #'ecoin--on-company-start nil t)
         (when (boundp 'evil-insert-state-exit-hook)
           (add-hook 'evil-insert-state-exit-hook #'ecoin--hide nil t))
         (add-hook 'kill-buffer-hook #'ecoin--disable-buffer nil t)
         (cl-pushnew ecoin-backend ecoin--served-by))
-    (ecoin--cancel-timer)
-    (ecoin--cancel-pending)
-    (ecoin--clear-overlay)
+    (ecoin--hide)
     (remove-hook 'pre-command-hook #'ecoin--pre-command t)
     (remove-hook 'post-command-hook #'ecoin--post-command t)
     (remove-hook 'window-selection-change-functions #'ecoin--on-window-change t)
+    (remove-hook 'completion-in-region-mode-hook #'ecoin--on-completion-in-region t)
+    (remove-hook 'company-completion-started-hook #'ecoin--on-company-start t)
     (when (boundp 'evil-insert-state-exit-hook)
       (remove-hook 'evil-insert-state-exit-hook #'ecoin--hide t))
     (remove-hook 'kill-buffer-hook #'ecoin--disable-buffer t)
@@ -1049,8 +1087,7 @@ Motion computed with the ghost on screen lands in the wrong column."
 
 (defun ecoin--turn-on ()
   (when (and (derived-mode-p 'prog-mode 'text-mode 'conf-mode)
-             (not (minibufferp))
-             (not buffer-read-only))
+             (not (minibufferp)))
     (ecoin-mode 1)))
 
 ;;;###autoload
