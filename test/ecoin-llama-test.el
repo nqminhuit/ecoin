@@ -173,6 +173,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
           (ecoin-llama-prefetch nil)
           (ecoin-llama-model nil)
           (ecoin-llama--last-model nil)
+          (ecoin-llama--last-url nil)
           (orig-http (symbol-function 'ecoin-llama--http)))
      (ecoin-llama--reset)
      (unwind-protect
@@ -444,7 +445,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
     (should (equal 128 (plist-get json :n_predict)))
     (should (equal 250 (plist-get json :t_max_predict_ms)))
     (should (eq t (plist-get json :cache_prompt)))
-    (should-not (plist-member json :stream_true))
+    (should (string-match-p "\"stream\":false" (ecoin-llama--encode-body body)))
     (should (null (plist-get json :stream)))
     (should (plist-member json :stream))
     (should (equal '("top_k" "top_p" "infill") (plist-get json :samplers)))
@@ -526,7 +527,8 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                  (lambda () (null ecoin-llama--inflight))))
         ;; The repeated failure lengthens the backoff, without a second message.
         (should (> ecoin-llama--backoff first-backoff))
-        (should (= 1 (length (ecoin-llama-test--messages-matching
+        ;; One announcement from the backend, one report of the manual request.
+        (should (= 2 (length (ecoin-llama-test--messages-matching
                               "no FIM tokens"))))))))
 
 (ert-deftest ecoin-llama-test-401-unauthorized-clears-on-key-change ()
@@ -585,7 +587,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
             :body (:error (:message "Context size has been exceeded.")))))
     (ecoin-llama-test--in-buffer "foo("
       (dotimes (_ 2)
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (insert "x"))
       (should (eq 'ready ecoin-llama--state))
@@ -633,7 +635,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
         (if (equal (plist-get r :path) ecoin-llama--path-props)
             (list :body (plist-put (copy-sequence ecoin-llama-test--props)
                                    :is_sleeping t))
-          '(:body (:content "ghost"))))
+          '(:delay 0.3 :body (:content "ghost"))))
     (let ((ecoin-llama-wake-timeout 77))
       (ecoin-llama-test--in-buffer "foo("
         (ecoin--request 'auto)
@@ -776,7 +778,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
 
 (ert-deftest ecoin-llama-test-the-default-backend-is-llama ()
   (should (eq 'llama (default-value 'ecoin-backend)))
-  (should (eq 'ecoin-llama (alist-get 'llama ecoin--backend-features))))
+  (should (eq 'ecoin-llama (ecoin--backend-get 'llama :feature))))
 
 ;;;; Gating, single flight, cancellation
 
@@ -1026,14 +1028,14 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
 
 ;;;; Post-processing
 
-(defun ecoin-llama-test--post (buffer content &optional keep-indent)
-  "Post-process CONTENT in a temp BUFFER whose \"|\" marks point."
+(defun ecoin-llama-test--post (buffer content)
+  "Post-process CONTENT in a temp BUFFER whose \"|\" marks point; return the text."
   (with-temp-buffer
     (insert buffer)
     (goto-char (point-min))
     (search-forward "|")
     (delete-char -1)
-    (ecoin-llama--postprocess content keep-indent)))
+    (car (ecoin-llama--postprocess-replace content))))
 
 (defconst ecoin-llama-test--post-cases
   '(;; Rule 1: control tokens that leaked into the content.
@@ -1149,11 +1151,6 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
       (should (= 1 (ecoin-llama-test--infills)))
       (should (= (point-max) (ecoin-item-end
                               (overlay-get ecoin--overlay 'ecoin-item)))))))
-
-(ert-deftest ecoin-llama-test-postprocess-keep-indent ()
-  (should (equal "    " (substring (ecoin-llama-test--post "    |" "        x" t)
-                                   0 4)))
-  (should (equal "        x" (ecoin-llama-test--post "    |" "        x" t))))
 
 (ert-deftest ecoin-llama-test-items-drop-empties-and-duplicates ()
   (with-temp-buffer
@@ -1311,29 +1308,28 @@ FN returns a content string or a full reply plist."
   (let ((ctx '(:prefix "" :middle "m" :suffix "\n")))
     (ecoin-llama--cache-store ctx '("a" "b" "a"))
     (ecoin-llama--cache-store ctx '("c" "d"))
-    (let ((key (ecoin-llama--cache-key "m" "\n")))
-      (should (equal '("c" "d" "a") (gethash key ecoin-llama--cache))))
+    (let ((entries (gethash (ecoin-llama--cache-key "" "\n") ecoin-llama--cache)))
+      (should (equal '("c" "d" "a") (cdr (assoc "m" entries)))))
     ;; An empty answer is an answer: asking again would give the same.
-    (ecoin-llama--cache-store '(:prefix "" :middle "n" :suffix "\n") '(""))
+    (ecoin-llama--cache-store '(:prefix "x" :middle "n" :suffix "\n") '(""))
     (should (= 2 (hash-table-count ecoin-llama--cache)))
-    (ecoin-llama--cache-store '(:prefix "" :middle "o" :suffix "\n") nil)
+    (ecoin-llama--cache-store '(:prefix "y" :middle "o" :suffix "\n") nil)
     (should (= 2 (hash-table-count ecoin-llama--cache))))
   (ecoin-llama--reset))
 
 (ert-deftest ecoin-llama-test-cache-lru-evicts-the-oldest ()
   (let ((ecoin-llama-cache-size 2))
     (ecoin-llama--reset)
-    (cl-flet ((ctx (m) (list :prefix "" :middle m :suffix "\n")))
-      (ecoin-llama--cache-store (ctx "a") '("1"))
-      (ecoin-llama--cache-store (ctx "b") '("2"))
-      ;; A lookup makes "a" the most recently used.
-      (with-temp-buffer
-        (insert "a")
-        (should (ecoin-llama--cache-lookup (ecoin-llama--context))))
-      (ecoin-llama--cache-store (ctx "c") '("3"))
-      (should (ecoin-llama--cache-has-p (ctx "a")))
-      (should-not (ecoin-llama--cache-has-p (ctx "b")))
-      (should (ecoin-llama--cache-has-p (ctx "c")))
+    ;; Distinct prefixes without newlines: one key each, no shifted keys.
+    (cl-flet ((ctx (p) (list :prefix p :middle "m" :suffix "\n")))
+      (ecoin-llama--cache-store (ctx "pa") '("1"))
+      (ecoin-llama--cache-store (ctx "pb") '("2"))
+      ;; A lookup makes "pa" the most recently used.
+      (should (ecoin-llama--cache-lookup (ctx "pa")))
+      (ecoin-llama--cache-store (ctx "pc") '("3"))
+      (should (ecoin-llama--cache-has-p (ctx "pa")))
+      (should-not (ecoin-llama--cache-has-p (ctx "pb")))
+      (should (ecoin-llama--cache-has-p (ctx "pc")))
       (should (= 2 (hash-table-count ecoin-llama--cache)))
       (should (= 2 (length ecoin-llama--cache-order))))
     (ecoin-llama--reset)))
@@ -1485,25 +1481,25 @@ The prefetch answer comes DELAY seconds late."
         (ecoin-llama-test--settle)
         (should (= 1 (ecoin-llama-test--infills)))))))
 
-(ert-deftest ecoin-llama-test-accept-line-entry-serves-the-remaining-lines ()
-  (ecoin-llama-test--with-server
-      (ecoin-llama-test--answer (lambda (_) "a()\nb()\nc()"))
-    (ecoin-llama-test--in-buffer "x = "
-      (ecoin-llama-test--show)
-      (ecoin-accept-line)
-      (should (equal "x = a()" (buffer-string)))
-      (ecoin-dismiss)
-      (ecoin--request 'auto)
-      (should (equal "\nb()\nc()" (ecoin-llama-test--ghost)))
-      (should (= 1 (ecoin-llama-test--infills)))
-      (ecoin-accept)
-      (should (equal "x = a()\nb()\nc()" (buffer-string))))))
-
 (defun ecoin-llama-test--display-and-note (text)
   "Display TEXT as the ghost at point, as the core does, and tell the backend."
   (let ((item (ecoin-make-item :text text :backend 'llama)))
     (ecoin--display item)
     (ecoin-backend-shown 'llama item)))
+
+(ert-deftest ecoin-llama-test-accept-line-entry-serves-the-remaining-lines ()
+  ;; No request ever answered this ghost: the remaining lines are seeded by
+  ;; showing it, so the server must see nothing.
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--in-buffer "x = "
+      (ecoin-llama-test--prime-ready)
+      (ecoin-llama-test--display-and-note "a()\nb()\nc()")
+      (ecoin-accept-line)
+      (should (equal "x = a()" (buffer-string)))
+      (ecoin-dismiss)
+      (ecoin--request 'auto)
+      (should (equal "\nb()\nc()" (ecoin-llama-test--ghost)))
+      (should (= 0 (ecoin-llama-test--infills))))))
 
 (defun ecoin-llama-test--type (char)
   "Type CHAR as the self-insert command does, running the core's hook."
@@ -1625,22 +1621,31 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
         (should (= 0 ecoin-llama-test--closed))))))
 
-(ert-deftest ecoin-llama-test-a-far-trigger-does-not-cancel-a-prefetch ()
-  (let ((ecoin-llama-n-suffix 1))
-    (ecoin-llama-test--with-server
-        (ecoin-llama-test--prefetch-answer "foo()" "next" 0.3)
-      (let ((ecoin-llama-prefetch t))
-        (ecoin-llama-test--in-buffer (concat (make-string 1 ?x) "(\n\n\n\n\nz(")
-          (goto-char (point-min))
-          (end-of-line)
-          (ecoin-llama-test--show)
-          (should (ecoin-llama-test--wait
-                   (lambda () (= 2 (ecoin-llama-test--infills)))))
-          (goto-char (point-max))
-          (ecoin--request 'auto)
-          (ecoin-llama-test--settle 0.1)
-          (should (= 0 ecoin-llama-test--closed))
-          (should ecoin-llama--queued))))))
+(ert-deftest ecoin-llama-test-a-trigger-elsewhere-aborts-a-prefetch-but-typing-does-not ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--answer
+       (lambda (body)
+         (if (equal (plist-get body :t_max_predict_ms) ecoin-llama-test--prefetch-ms)
+             '(:hang t)
+           "foo()\nbar()")))
+    (let ((ecoin-llama-prefetch t))
+      (ecoin-llama-test--in-buffer "x = "
+        (ecoin-llama-test--show)
+        (should (ecoin-llama-test--wait
+                 (lambda () (= 2 (ecoin-llama-test--infills)))))
+        (should (ecoin-llama--job-prefetch ecoin-llama--inflight))
+        ;; Typing the ghost's next characters keeps the prefetch's answer useful.
+        (ecoin-llama-test--type ?f)
+        (ecoin-llama-test--settle 0.1)
+        (should (= 0 ecoin-llama-test--closed))
+        (should (= 2 (ecoin-llama-test--infills)))
+        (should (ecoin-llama--job-prefetch ecoin-llama--inflight))
+        ;; A request before the prefetch's point makes its answer useless.
+        (goto-char (point-min))
+        (ecoin--request 'manual)
+        (should (ecoin-llama-test--wait
+                 (lambda () (= 3 (ecoin-llama-test--infills)))))
+        (should (= 1 ecoin-llama-test--closed))))))
 
 (ert-deftest ecoin-llama-test-background-needs-recent-activity ()
   (ecoin-llama-test--prime-ready)
@@ -1753,22 +1758,26 @@ The server answers every request; nothing but a prefetch can follow SETUP."
     (when-let* ((ring (ecoin-llama--current-ring)))
       (ecoin-llama--ring-queue ring))))
 
+(defun ecoin-llama-test--similarity (a b)
+  "Set-variant Dice similarity of the texts A and B."
+  (ecoin-llama--dice (ecoin-llama--token-set a) (ecoin-llama--token-set b)))
+
 (ert-deftest ecoin-llama-test-dice-values ()
   (let ((near (lambda (a b) (< (abs (- a b)) 1e-9))))
-    (should (funcall near 1.0 (ecoin-llama--similarity "a b c" "c b a")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "a b" "c d")))
-    (should (funcall near (/ 2.0 3) (ecoin-llama--similarity "a b c" "a b d")))
-    (should (funcall near 0.8 (ecoin-llama--similarity "a b c d e" "a b c d x")))
-    (should (funcall near 1.0 (ecoin-llama--similarity "" "!! ??")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "a" "")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "a b c" "c b a")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "a b" "c d")))
+    (should (funcall near (/ 2.0 3) (ecoin-llama-test--similarity "a b c" "a b d")))
+    (should (funcall near 0.8 (ecoin-llama-test--similarity "a b c d e" "a b c d x")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "" "!! ??")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "a" "")))
     ;; The set variant: duplicates do not push it above 1 (llama.vim: 1.5).
-    (should (funcall near 1.0 (ecoin-llama--similarity "a" "a a a")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "a" "a a a")))
     ;; An underscore is part of a token, whatever the syntax table says.
-    (should (funcall near 1.0 (ecoin-llama--similarity "foo_bar" "foo_bar")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "foo_bar" "foo bar")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "foo_bar" "foo_bar")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "foo_bar" "foo bar")))
     (with-temp-buffer
       (emacs-lisp-mode)
-      (should (funcall near 0.0 (ecoin-llama--similarity "foo_bar" "foo bar"))))))
+      (should (funcall near 0.0 (ecoin-llama-test--similarity "foo_bar" "foo bar"))))))
 
 (ert-deftest ecoin-llama-test-pick-evicts-above-0.9-and-keeps-0.9 ()
   (let ((ring (ecoin-llama--make-ring))
@@ -2483,7 +2492,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (ecoin-dismiss)
         (ecoin-llama-test--put ring (ecoin-llama-test--chunk "a"))
         (insert "x")
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 1 ecoin-llama--halvings))
         (should (= 12000 (ecoin-llama--extra-cap)))
@@ -2495,7 +2504,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (let ((ecoin-llama-extra-max-chars 8000))
           (should (= 4000 (ecoin-llama--extra-cap))))
         (insert "y")
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 6000 (ecoin-llama--extra-cap)))
         (should (= 1 (length (ecoin-llama-test--messages-matching
@@ -2511,13 +2520,13 @@ The server answers every request; nothing but a prefetch can follow SETUP."
                      :body (:error (:message "Context size has been exceeded.")))))
     (ecoin-llama-test--in-buffer "foo("
       (let ((ring (ecoin-llama--current-ring t)))
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 0 ecoin-llama--halvings))
         (ecoin-llama-test--put ring (ecoin-llama-test--chunk "a"))
         (dotimes (_ 2)
           (insert "x")
-          (ecoin--request 'manual)
+          (ecoin--request 'auto)
           (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight)))))
         (should (= 2 ecoin-llama--halvings))
         (should (= 1 (length (ecoin-llama-test--messages-matching "no completion"))))
@@ -2647,7 +2656,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
                      (sort (copy-sequence ecoin-llama--stat-counts)
                            (lambda (a b) (string< (symbol-name (car a))
                                                   (symbol-name (car b)))))))
-      (should (equal "1 exact, 1 typed-through, 1 misses = 67% hit"
+      (should (equal "1 exact, 1 typed-through, 1 misses = 67% hit, since reset"
                      (cdr (assoc "cache" (ecoin-llama-test--stat-rows)))))
       (ecoin-stats-reset)
       (should-not ecoin-llama--stat-counts))))
@@ -2675,7 +2684,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (ecoin-llama-test--wait
                  (lambda () (and (= 2 (ecoin-llama-test--infills))
                                  (null ecoin-llama--inflight)))))
-        (should (equal "1 prefetches, 0 warm-ups"
+        (should (equal "1 prefetches, 0 warm-ups, since reset"
                        (cdr (assoc "background" (ecoin-llama-test--stat-rows)))))
         ;; The prefetch's timings are not the user's latency to a ghost.
         (should (= 1 (ecoin--ring-count ecoin-llama--stat-timings)))
