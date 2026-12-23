@@ -82,11 +82,13 @@ Nil suits a single-model server; a llama.cpp router needs a string."
   :type 'integer)
 
 (defcustom ecoin-llama-max-prefix-chars 12000
-  "Cap on the prefix context; whole lines are dropped from its top."
+  "Cap on the prefix context; whole lines are dropped from its top.
+A single longer line is cut by characters."
   :type 'integer)
 
 (defcustom ecoin-llama-max-suffix-chars 4000
-  "Cap on the suffix context; whole lines are dropped from its bottom."
+  "Cap on the suffix context; whole lines are dropped from its bottom.
+A single longer text after point is cut by characters."
   :type 'integer)
 
 (defcustom ecoin-llama-n-predict 128
@@ -1089,48 +1091,70 @@ Return the reason, plain text."
   "Return the /infill context around point as a plist.
 With INSERTION, a string, build it as if INSERTION were inserted at point and
 point were after it; the buffer is not changed.
-Keys: :prefix :middle :suffix :n-indent :text-before :text-after."
+Keys: :prefix :middle :suffix :n-indent."
   (save-restriction
     (widen)
     (save-excursion
       (let* ((inhibit-field-text-motion t)
+             (max-prefix ecoin-llama-max-prefix-chars)
+             (max-suffix ecoin-llama-max-suffix-chars)
              (pt (point))
              (bol (progn (forward-line 0) (point)))
              (eol (line-end-position))
-             (head (concat (buffer-substring-no-properties bol pt) insertion))
+             ;; One char over each cap is enough to tell that it was cut.
+             (from (max bol (- pt max-prefix 1)))
+             (head (concat (buffer-substring-no-properties from pt) insertion))
              ;; Complete lines of the insertion join the lines above; the
              ;; last one is the line point is on.
              (parts (split-string head "\n"))
              (text-before (car (last parts)))
+             (long-before (> (length text-before) max-prefix))
              (extra (last (butlast parts) ecoin-llama-n-prefix))
-             (text-after (buffer-substring-no-properties pt eol))
+             (text-after (buffer-substring-no-properties
+                          pt (min eol (+ pt max-suffix 1))))
+             (long-after (> (length text-after) max-suffix))
              (line (concat text-before text-after))
-             (blank (string-match-p "\\`[ \t]*\\'" line))
-             (above (concat
-                     (buffer-substring-no-properties
-                      (progn (forward-line (- (max 0 (- ecoin-llama-n-prefix
-                                                        (length extra)))))
-                             (point))
-                      bol)
-                     (mapconcat (lambda (l) (concat l "\n")) extra "")))
-             (below (buffer-substring-no-properties
-                     (progn (goto-char eol) (forward-line 1) (point))
-                     (progn (forward-line ecoin-llama-n-suffix) (point)))))
-        (when (and (> (length below) 0)
-                   (not (string-suffix-p "\n" below)))
-          (setq below (concat below "\n")))
-        (list :prefix (ecoin--json-safe
-                       (ecoin-llama--cut-top above ecoin-llama-max-prefix-chars))
-              :middle (if blank "" (ecoin--json-safe text-before))
+             (blank (and (not long-before) (not long-after)
+                         (string-match-p "\\`[ \t]*\\'" line)))
+             (above
+              (unless long-before
+                (let ((start (progn (forward-line (- (max 0 (- ecoin-llama-n-prefix
+                                                               (length extra)))))
+                                    (point))))
+                  (concat (buffer-substring-no-properties
+                           (max start (- bol max-prefix 1)) bol)
+                          (mapconcat (lambda (l) (concat l "\n")) extra "")))))
+             (below
+              (unless long-after
+                (let* ((start (progn (goto-char eol) (forward-line 1) (point)))
+                       (end (progn (forward-line ecoin-llama-n-suffix) (point)))
+                       (text (buffer-substring-no-properties
+                              start (min end (+ start max-suffix 1)))))
+                  (if (or (string-empty-p text) (string-suffix-p "\n" text))
+                      text
+                    (concat text "\n"))))))
+        (list :prefix (if long-before
+                          ""
+                        (ecoin--json-safe
+                         (ecoin-llama--cut-top above max-prefix)))
+              :middle (cond (blank "")
+                            (long-before
+                             (ecoin--json-safe
+                              (substring text-before (- max-prefix))))
+                            (t (ecoin--json-safe text-before)))
               :suffix (ecoin--json-safe
-                       (concat text-after "\n"
-                               (ecoin-llama--cut-bottom
-                                below ecoin-llama-max-suffix-chars)))
-              :n-indent (if blank 0
-                          (string-match "\\`[ \t]*" line)
-                          (match-end 0))
-              :text-before text-before
-              :text-after text-after)))))
+                       (if long-after
+                           (substring text-after 0 max-suffix)
+                         (concat text-after "\n"
+                                 (ecoin-llama--cut-bottom below max-suffix))))
+              :n-indent (cond (blank 0)
+                              ;; The copy of the line lost its indentation.
+                              ((and (> from bol) (null (cdr parts)))
+                               (goto-char bol)
+                               (skip-chars-forward " \t" pt)
+                               (- (point) bol))
+                              (t (string-match "\\`[ \t]*" line)
+                                 (match-end 0))))))))
 
 ;;;; Post-processing
 
@@ -1143,9 +1167,17 @@ Keys: :prefix :middle :suffix :n-indent :text-before :text-after."
           "\\|endfor\\|endwhile\\|endfunction\\|end;\\|end,\\)[ \t]*\\'")
   "A line that only closes a block.")
 
-(defconst ecoin-llama--repeat-regexps
-  '("\\(.\\{3,\\}\\)\\1\\{5,\\}$" "\\(.\\{10,\\}\\)\\1\\{3,\\}$")
-  "Degenerate repetition at the end of a line (Tabby).")
+(defun ecoin-llama--repetitive-p (line)
+  "Non-nil if LINE ends in a degenerate repetition (the Tabby rules).
+That is, 3 or more chars 6 times, or 10 or more chars 4 times."
+  (let ((n (length line)))
+    (cl-loop for unit from 3 to (/ n 4)
+             for start = (- n (* unit (if (< unit 10) 6 4)))
+             ;; The tail has period UNIT if it equals itself shifted by UNIT.
+             thereis (and (>= start 0)
+                          (eq t (compare-strings line start (- n unit)
+                                                 line (+ start unit) n
+                                                 case-fold-search))))))
 
 (defun ecoin-llama--lines-after (n)
   "The N lines below the current one, without newlines."
@@ -1288,8 +1320,7 @@ accepting must replace."
                                    (min (match-end 0) (length text-before)))))
         (unless (ecoin-llama--discard-p lines text-before text-after next)
           (setq lines (ecoin-llama--cut-repeats lines))
-          (unless (cl-some (lambda (re) (string-match-p re (car (last lines))))
-                           ecoin-llama--repeat-regexps)
+          (unless (ecoin-llama--repetitive-p (car (last lines)))
             (when (string-match-p "[^ \t]" text-after)
               (let ((first (car lines))
                     (tail (string-trim text-after)))
@@ -1550,6 +1581,7 @@ accepting all of it."
 
 (defconst ecoin-llama--queue-max 16 "Chunks waiting to enter a ring.")
 (defconst ecoin-llama--pick-min-lines 3 "Fewest lines of a chunk.")
+(defconst ecoin-llama--chunk-max-chars 4000 "Most chars of a chunk.")
 (defconst ecoin-llama--far-distance 32
   "Lines point must move after the last far pick for the next one.")
 (defconst ecoin-llama--far-scope 1024 "How far above point far picks look.")
@@ -1645,6 +1677,7 @@ Nil when the ring is off."
        (> ecoin-llama-ring-chunks 0)
        buffer-file-name
        (bound-and-true-p ecoin-mode)
+       (<= (buffer-size) ecoin-max-chars)
        (not (file-remote-p buffer-file-name))
        (not (ecoin--excluded-p))))
 
@@ -1669,17 +1702,18 @@ Nil when the ring is off."
 
 (defun ecoin-llama--serialize (chunks)
   "Vector of the objects sent for CHUNKS, oldest first, under the char cap.
-The newest chunks win: older ones are dropped until the text fits."
+The newest chunks win: one that does not fit what is left is skipped."
   (let ((budget (ecoin-llama--extra-cap))
         (kept nil))
     (cl-loop for chunk in (reverse (last (seq-remove #'ecoin-llama--excluded-chunk-p
                                                      chunks)
                                          (max 0 ecoin-llama-ring-chunks)))
-             do (setq budget (- budget (length (plist-get chunk :text))))
-             while (>= budget 0)
-             do (push (list :filename (plist-get chunk :filename)
-                            :text (plist-get chunk :text))
-                      kept))
+             for size = (length (plist-get chunk :text))
+             when (<= size budget)
+             do (setq budget (- budget size))
+             (push (list :filename (plist-get chunk :filename)
+                         :text (plist-get chunk :text))
+                   kept))
     (vconcat kept)))
 
 (defun ecoin-llama--ring-extra (ring)
@@ -1778,7 +1812,8 @@ dropped."
 
 (defun ecoin-llama--pick (ring name text evict)
   "Queue TEXT, from the current buffer's file NAME, in RING as a chunk."
-  (let ((text (ecoin--json-safe text)))
+  (let ((text (ecoin--json-safe
+               (ecoin-llama--cut-bottom text ecoin-llama--chunk-max-chars))))
     (when (and (>= (cl-count ?\n text) ecoin-llama--pick-min-lines)
                (string-match-p "[[:alnum:]_]" text)
                (ecoin-llama--enqueue
@@ -1941,6 +1976,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
       (setq ecoin-llama--seen-kill head)
       (when-let* ((source ecoin-llama--kill-source)
                   ((eq (cdr source) head))
+                  ((<= (length head) ecoin-max-chars))
                   ((buffer-live-p (car source))))
         (setq ecoin-llama--kill-source nil)
         (with-current-buffer (car source)
