@@ -51,7 +51,13 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                 :head head :body body :raw raw))))))
 
 (defun ecoin-llama-test--reply-bytes (reply)
-  "The HTTP response bytes for the reply plist REPLY."
+  "The HTTP response bytes for the reply plist REPLY; :raw gives them verbatim."
+  (if-let* ((raw (plist-get reply :raw)))
+      (encode-coding-string raw 'utf-8)
+    (ecoin-llama-test--framed-bytes reply)))
+
+(defun ecoin-llama-test--framed-bytes (reply)
+  "A Content-Length response for the reply plist REPLY."
   (let* ((status (or (plist-get reply :status) 200))
          (body (plist-get reply :body))
          (payload (cond ((stringp body) (encode-coding-string body 'utf-8))
@@ -74,6 +80,18 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                    (delete-process client)))))
     (cond ((plist-get reply :hang) nil)
           ((plist-get reply :close) (delete-process client))
+          ((plist-get reply :split)
+           ;; The head and half the body now, the rest after a pause.
+           (let* ((bytes (ecoin-llama-test--reply-bytes reply))
+                  (head (+ 4 (string-search "\r\n\r\n" bytes)))
+                  (cut (+ head (/ (- (length bytes) head) 2))))
+             (process-put client 'answered t)
+             (process-send-string client (substring bytes 0 cut))
+             (run-at-time 0.05 nil
+                          (lambda ()
+                            (when (process-live-p client)
+                              (process-send-string client (substring bytes cut))
+                              (delete-process client))))))
           ((> delay 0) (run-at-time delay nil send))
           (t (funcall send)))))
 
@@ -3074,7 +3092,7 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
     (let ((ecoin-llama-request-timeout 0.5))
       (ecoin-llama-test--in-buffer "foo("
         (ecoin-llama-test--prime-ready)
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
         (ecoin-backend-cancel 'llama ecoin-llama--inflight)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
@@ -3092,7 +3110,7 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
     (let ((ecoin-llama-request-timeout 0.5))
       (ecoin-llama-test--in-buffer "foo("
         (ecoin-llama-test--prime-ready)
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
         (ecoin-backend-cancel 'llama ecoin-llama--inflight)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
@@ -3294,6 +3312,205 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
       (should (equal '("notes.txt")
                      (mapcar (lambda (c) (plist-get c :filename))
                              (ecoin-llama-test--queue notes)))))))
+
+;;;; Split replies and wake timeouts
+
+(ert-deftest ecoin-llama-test-a-split-completion-is-delivered-whole ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--answer (lambda (_) (list :split t :body '(:content "whole"))))
+    (ecoin-llama-test--in-buffer "foo("
+      (should (equal "whole" (ecoin-llama-test--show))))))
+
+(ert-deftest ecoin-llama-test-a-split-chunked-completion-is-delivered-whole ()
+  (let ((raw (concat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "b\r\n{\"content\":\r\n8\r\n\"whole\"}\r\n0\r\n\r\n")))
+    (ecoin-llama-test--with-server
+        (ecoin-llama-test--answer (lambda (_) (list :split t :raw raw)))
+      (ecoin-llama-test--in-buffer "foo("
+        (should (equal "whole" (ecoin-llama-test--show)))))))
+
+(ert-deftest ecoin-llama-test-a-timeout-then-sleep-wakes-once-then-gives-up ()
+  (let ((props 0) (infills 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body (if (= 1 (cl-incf props))
+                              ecoin-llama-test--props
+                            (plist-put (copy-sequence ecoin-llama-test--props)
+                                       :is_sleeping t)))
+            (cl-incf infills)
+            '(:hang t)))
+      (let ((ecoin-llama-request-timeout 0.3)
+            (ecoin-llama-wake-timeout 0.5))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin--request 'manual)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (eq 'error ecoin-llama--state))
+          ;; The backend announces the error once, the manual request reports it.
+          (should (= 2 (length (ecoin-llama-test--messages-matching "did not wake up"))))
+          ;; One completion sent at the normal timeout, one at the wake timeout.
+          (should (equal '(0.5 0.3)
+                         (mapcar #'cadr (seq-filter
+                                         (lambda (c)
+                                           (equal (car c) ecoin-llama--path-infill))
+                                         ecoin-llama-test--calls))))
+          (ecoin-llama-test--settle 0.3)
+          (should (= 2 infills))
+          (should (= 3 (ecoin-llama-test--count ecoin-llama--path-props))))))))
+
+;;;; Cache, repetition and limits
+
+(defun ecoin-llama-test--letters (n)
+  "A string of N letters, cycling through the alphabet."
+  (apply #'string (cl-loop for i below n collect (+ ?a (% i 26)))))
+
+(ert-deftest ecoin-llama-test-a-cache-miss-hashes-a-few-times-in-a-long-buffer ()
+  (with-temp-buffer
+    (dotimes (i 300) (insert (format "%-60s\n" (format "line %d" i))))
+    (goto-char (point-max))
+    (ecoin-llama--cache-store (ecoin-llama--context) '("warm"))
+    (insert "z")
+    (let ((ctx (ecoin-llama--context))
+          (hashes 0)
+          (orig (symbol-function 'secure-hash)))
+      (cl-letf (((symbol-function 'secure-hash)
+                 (lambda (&rest args) (cl-incf hashes) (apply orig args))))
+        (should-not (ecoin-llama--cache-lookup ctx)))
+      (should (<= hashes 6)))))
+
+(ert-deftest ecoin-llama-test-typed-through-crosses-a-newline ()
+  (ecoin-llama-test--with-server (ecoin-llama-test--answer (lambda (_) "foo\nbar"))
+    (ecoin-llama-test--in-buffer "x = "
+      (ecoin-llama-test--show)
+      (ecoin-dismiss)
+      (insert "foo\nb")
+      (ecoin--request 'auto)
+      (should (equal "ar" (ecoin-llama-test--ghost)))
+      (should (= 1 (ecoin-llama-test--infills))))))
+
+(ert-deftest ecoin-llama-test-the-cache-keeps-the-newest-sixteen-middles ()
+  (ecoin-llama--reset)
+  (dotimes (i 17)
+    (ecoin-llama--cache-store (list :prefix "p" :middle (format "m%d" i) :suffix "s")
+                              (list (format "c%d" i))))
+  (should (= 1 (hash-table-count ecoin-llama--cache)))
+  (should (= 16 (length (gethash (ecoin-llama--cache-key "p" "s") ecoin-llama--cache))))
+  (should-not (ecoin-llama--cache-has-p (list :prefix "p" :middle "m0" :suffix "s")))
+  (should (ecoin-llama--cache-has-p (list :prefix "p" :middle "m16" :suffix "s")))
+  (ecoin-llama--reset))
+
+(ert-deftest ecoin-llama-test-repetition-needs-six-short-or-four-long-units-at-the-end ()
+  (dolist (line '("abcabcabcabcabcabc"
+                  "0123456789012345678901234567890123456789"
+                  "foo abcabcabcabcabcabc"
+                  "xx0123456789012345678901234567890123456789"))
+    (should (ecoin-llama--repetitive-p line)))
+  (dolist (line (list "abcabcabcabcabc"
+                      (apply #'concat (make-list 3 "abcdefghij"))
+                      "abcabcabcabcabcabcx"))
+    (should-not (ecoin-llama--repetitive-p line))))
+
+(ert-deftest ecoin-llama-test-repetition-check-is-fast-on-long-lines ()
+  (let ((line (concat (make-string 4000 ?A) "\""))
+        (start (float-time)))
+    (should-not (ecoin-llama--repetitive-p line))
+    (should (< (- (float-time) start) 0.5))))
+
+(ert-deftest ecoin-llama-test-a-long-line-before-point-is-cut-to-the-cap ()
+  (let* ((ecoin-llama-max-prefix-chars 100)
+         (line (ecoin-llama-test--letters 1000)))
+    (ecoin-llama-test--context (concat line "|")
+      (should (equal (substring line -100) (plist-get ctx :middle)))
+      (should (equal "" (plist-get ctx :prefix))))))
+
+(ert-deftest ecoin-llama-test-a-long-line-after-point-is-cut-to-the-cap ()
+  (let* ((ecoin-llama-max-suffix-chars 100)
+         (line (ecoin-llama-test--letters 1000)))
+    (ecoin-llama-test--context (concat "|" line "\nnext line\n")
+      (should (equal (substring line 0 100) (plist-get ctx :suffix)))
+      (should-not (string-match-p "next" (plist-get ctx :suffix))))))
+
+(ert-deftest ecoin-llama-test-no-picks-from-a-buffer-over-the-size-limit ()
+  (let ((ecoin-max-chars 100))
+    (ecoin-llama-test--with-dir dir
+      (let ((buffer (ecoin-llama-test--file dir "a.py" (ecoin-llama-test--code "a" 20))))
+        (ecoin-llama--note-switch buffer)
+        (should-not (ecoin-llama-test--queue buffer))))))
+
+(ert-deftest ecoin-llama-test-no-copies-of-more-than-the-size-limit ()
+  (let ((ecoin-max-chars 100))
+    (ecoin-llama-test--with-dir dir
+      (let ((buffer (ecoin-llama-test--file dir "a.py" "x\n")))
+        (with-current-buffer buffer
+          (let ((this-command 'kill-ring-save))
+            (run-hooks 'pre-command-hook)
+            (kill-new (concat (ecoin-llama-test--code "k" 10) "\n"))
+            (run-hooks 'post-command-hook)))
+        (ecoin-llama--poll-kill)
+        (should-not (ecoin-llama-test--queue buffer))))))
+
+(ert-deftest ecoin-llama-test-a-chunk-is-at-most-4000-chars-and-ends-in-a-newline ()
+  (ecoin-llama-test--with-dir dir
+    (let ((buffer (ecoin-llama-test--file dir "a.py" "x\n"))
+          (text (concat (mapconcat (lambda (_) (make-string 199 ?x))
+                                   (number-sequence 1 40) "\n")
+                        "\n")))
+      (with-current-buffer buffer
+        (let ((this-command 'kill-ring-save))
+          (run-hooks 'pre-command-hook)
+          (kill-new text)
+          (run-hooks 'post-command-hook)))
+      (ecoin-llama--poll-kill)
+      (let ((chunk (car (ecoin-llama-test--queue buffer))))
+        (should chunk)
+        (should (<= (length (plist-get chunk :text)) 4000))
+        (should (string-suffix-p "\n" (plist-get chunk :text)))))))
+
+(ert-deftest ecoin-llama-test-an-oversize-newest-chunk-does-not-drop-older-ones ()
+  (let* ((ecoin-llama-extra-max-chars 150)
+         (ring (ecoin-llama--make-ring
+                :chunks (list (list :filename "old.py"
+                                    :text (concat (make-string 99 ?a) "\n"))
+                              (list :filename "new.py"
+                                    :text (concat (make-string 199 ?b) "\n"))))))
+    (should (equal '("old.py")
+                   (mapcar (lambda (o) (plist-get o :filename))
+                           (car (ecoin-llama--ring-extra ring)))))))
+
+(ert-deftest ecoin-llama-test-a-queued-request-starts-when-the-one-in-flight-ends ()
+  (let ((ecoin-llama-retry-delay 5) (n 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body ecoin-llama-test--props)
+            (cl-incf n)
+            (if (= n 1)
+                '(:delay 0.2 :body (:content "first"))
+              '(:body (:content "second")))))
+      (ecoin-llama-test--in-buffer "x = "
+        (ecoin-llama-test--prime-ready)
+        (ecoin--request 'auto)
+        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+        (insert "y")
+        (ecoin--request 'auto)
+        (should ecoin-llama--queued)
+        (should (ecoin-llama-test--wait
+                 (lambda () (equal "second" (ecoin-llama-test--ghost)))
+                 2))))))
+
+(ert-deftest ecoin-llama-test-the-queue-waits-while-a-ghost-shows ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--with-ring ring
+      (let ((chunk (ecoin-llama-test--chunk "a")))
+        (ecoin-llama--enqueue ring chunk t)
+        (ecoin-llama-test--display-and-note "foo")
+        (ecoin-llama--ring-promote)
+        (should (equal (list chunk) (ecoin-llama--ring-queue ring)))
+        (should-not (ecoin-llama--ring-chunks ring))
+        (ecoin-dismiss)
+        (ecoin-llama--ring-promote)
+        (should-not (ecoin-llama--ring-queue ring))
+        (should (equal (list chunk) (ecoin-llama--ring-chunks ring)))))))
 
 (provide 'ecoin-llama-test)
 ;;; ecoin-llama-test.el ends here
