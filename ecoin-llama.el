@@ -1166,35 +1166,31 @@ while BEFORE+GHOST is balanced.  AFTER must hold nothing but closers."
                                 (concat before ghost after) c))))
                    chars))))
 
-(defun ecoin-llama--postprocess (content &optional keep-indent)
-  "Turn the raw server CONTENT into ghost text for point, or nil for none.
-See `ecoin-llama--postprocess-replace' for KEEP-INDENT."
-  (car (ecoin-llama--postprocess-replace content keep-indent)))
+(defun ecoin-llama--postprocess (content)
+  "Turn the raw server CONTENT into ghost text for point, or nil for none."
+  (car (ecoin-llama--postprocess-replace content)))
 
-(defun ecoin-llama--postprocess-replace (content &optional keep-indent)
+(defun ecoin-llama--postprocess-replace (content)
   "Post-process CONTENT into (TEXT . REPLACE-EOL), or nil for no ghost.
 REPLACE-EOL is non-nil when TEXT carries the closers after point, which
-accepting must replace.
-With KEEP-INDENT, put back the indentation removed from a whitespace-only
-line, since the core's dedent step on delivery removes it."
+accepting must replace."
   (let* ((text (replace-regexp-in-string ecoin-llama--leak-regexp "" content t t))
          (rev (reverse (split-string text "\n")))
          (text-before (buffer-substring-no-properties
                        (line-beginning-position) (point)))
          (text-after (buffer-substring-no-properties
                        (point) (line-end-position)))
-         (blank-line (string-blank-p (concat text-before text-after)))
-         (removed "")
          (replace nil))
     (while (and rev (string-blank-p (car rev))) (pop rev))
     (when rev
       (setcar rev (string-trim-right (car rev)))
       (let* ((lines (nreverse rev))
              (next (ecoin-llama--lines-after (+ 200 (length lines)))))
-        (when (and blank-line (string-match "\\`[ \t]+" (car lines)))
-          (let ((k (min (match-end 0) (length text-before))))
-            (setq removed (substring (car lines) 0 k))
-            (setcar lines (substring (car lines) k))))
+        ;; Models often repeat the indentation already before point.
+        (when (and (string-blank-p text-before)
+                   (string-match "\\`[ \t]+" (car lines)))
+          (setcar lines (substring (car lines)
+                                   (min (match-end 0) (length text-before)))))
         (unless (ecoin-llama--discard-p lines text-before text-after next)
           (setq lines (ecoin-llama--cut-repeats lines))
           (unless (cl-some (lambda (re) (string-match-p re (car (last lines))))
@@ -1216,13 +1212,13 @@ line, since the core's dedent step on delivery removes it."
               (setq lines (ecoin-llama--snip-closers lines next)))
             (let ((out (string-join lines "\n")))
               (when (string-match-p "[^ \t\n]" out)
-                (cons (concat (and keep-indent removed) out) replace)))))))))
+                (cons out replace)))))))))
 
 (defun ecoin-llama--items (contents)
   "Convert raw CONTENTS to `ecoin-item's for point; drop empties and duplicates."
   (let ((seen nil) (items nil))
     (dolist (c contents)
-      (when-let* ((res (ecoin-llama--postprocess-replace c t)))
+      (when-let* ((res (ecoin-llama--postprocess-replace c)))
         (let ((key (string-trim (car res))))
           (unless (member key seen)
             (push key seen)

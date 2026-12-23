@@ -569,7 +569,7 @@ TRIGGER is `auto' or `manual'."
                                      (unless (ecoin-item-backend item)
                                        (setf (ecoin-item-backend item) backend))
                                      (> (length (ecoin-item-text item)) 0))
-                                   (mapcar #'ecoin--dedent-item items))))
+                                   items)))
             (ecoin--handle-items shown)
             (when (and shown (ecoin-request-time req))
               (ecoin--stat 'latency (ecoin-item-backend (car shown))
@@ -688,28 +688,6 @@ Typing the last char accepts the item."
         t))))
 
 ;;;; Accepting
-
-(defun ecoin--dedent-item (item)
-  "Return ITEM, or a copy without the indentation already before point.
-Done on delivery so that the ghost shows exactly what accepting inserts."
-  (let ((text (ecoin-item-text item)))
-    (if (equal text (ecoin--dedent text))
-        item
-      (let ((copy (copy-ecoin-item item)))
-        (setf (ecoin-item-text copy) (ecoin--dedent text))
-        copy))))
-
-(defun ecoin--dedent (text)
-  "Drop from TEXT the indentation already before point, if point is in indentation.
-Models often repeat the indentation of the current line at the start of
-their suggestion."
-  (let ((existing (save-excursion
-                    (let ((here (point)))
-                      (skip-chars-backward " \t")
-                      (and (bolp) (- here (point)))))))
-    (if (and existing (string-match "\\`[ \t]+" text))
-        (substring text (min (match-end 0) existing))
-      text)))
 
 (defun ecoin--accept (transform &optional kind)
   "Insert TRANSFORM applied to the ghost text (nil means all of it).
