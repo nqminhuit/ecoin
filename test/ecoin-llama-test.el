@@ -1661,8 +1661,10 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         ;; A request before the prefetch's point makes its answer useless.
         (goto-char (point-min))
         (ecoin--request 'manual)
+        ;; Well inside the 2 s request timeout: the abort is what sends it.
         (should (ecoin-llama-test--wait
-                 (lambda () (= 3 (ecoin-llama-test--infills)))))
+                 (lambda () (= 3 (ecoin-llama-test--infills)))
+                 1))
         (should (= 1 ecoin-llama-test--closed))))))
 
 (ert-deftest ecoin-llama-test-background-needs-recent-activity ()
@@ -3478,7 +3480,7 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
                            (car (ecoin-llama--ring-extra ring)))))))
 
 (ert-deftest ecoin-llama-test-a-queued-request-starts-when-the-one-in-flight-ends ()
-  (let ((ecoin-llama-retry-delay 5) (n 0))
+  (let ((n 0))
     (ecoin-llama-test--with-server
         (lambda (r)
           (if (equal (plist-get r :path) ecoin-llama--path-props)
@@ -3487,16 +3489,18 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
             (if (= n 1)
                 '(:delay 0.2 :body (:content "first"))
               '(:body (:content "second")))))
-      (ecoin-llama-test--in-buffer "x = "
-        (ecoin-llama-test--prime-ready)
-        (ecoin--request 'auto)
-        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
-        (insert "y")
-        (ecoin--request 'auto)
-        (should ecoin-llama--queued)
-        (should (ecoin-llama-test--wait
-                 (lambda () (equal "second" (ecoin-llama-test--ghost)))
-                 2))))))
+      ;; Far longer than the answer takes: only the end of the request may start it.
+      (let ((ecoin-llama-retry-delay 5))
+        (ecoin-llama-test--in-buffer "x = "
+          (ecoin-llama-test--prime-ready)
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+          (insert "y")
+          (ecoin--request 'auto)
+          (should ecoin-llama--queued)
+          (should (ecoin-llama-test--wait
+                   (lambda () (equal "second" (ecoin-llama-test--ghost)))
+                   2)))))))
 
 (ert-deftest ecoin-llama-test-the-queue-waits-while-a-ghost-shows ()
   (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
