@@ -82,11 +82,13 @@ Nil suits a single-model server; a llama.cpp router needs a string."
   :type 'integer)
 
 (defcustom ecoin-llama-max-prefix-chars 12000
-  "Cap on the prefix context; whole lines are dropped from its top."
+  "Cap on the prefix context; whole lines are dropped from its top.
+A single longer line is cut by characters."
   :type 'integer)
 
 (defcustom ecoin-llama-max-suffix-chars 4000
-  "Cap on the suffix context; whole lines are dropped from its bottom."
+  "Cap on the suffix context; whole lines are dropped from its bottom.
+A single longer text after point is cut by characters."
   :type 'integer)
 
 (defcustom ecoin-llama-n-predict 128
@@ -135,7 +137,8 @@ Manual requests ignore it."
   :type 'integer)
 
 (defcustom ecoin-llama-cache-size 250
-  "Number of contexts whose raw completions are kept, least recently used out."
+  "Number of contexts whose raw completions are kept, least recently used out.
+A context is the text around one line, with the last few states of it."
   :type 'integer)
 
 (defcustom ecoin-llama-prefetch t
@@ -145,7 +148,8 @@ The answer only fills the cache."
 
 (defcustom ecoin-llama-prefetch-t-max-predict-ms 500
   "Generation time budget of a speculative prefetch request.
-Lower than for a user request because a prefetch holds the single flight."
+Larger than for a user request, as nobody waits for the answer yet; the
+prefetch holds the single flight meanwhile."
   :type 'integer)
 
 (defcustom ecoin-llama-activity-window 30
@@ -182,7 +186,8 @@ Lower than for a user request because a prefetch holds the single flight."
 (defconst ecoin-llama--backoff-max 60 "Seconds of the longest backoff.")
 
 (defvar ecoin-llama--state 'unknown
-  "Server state; see the state machine in the spec of the backend.")
+  "Server state: `unknown', `ready', `sleeping', `loading', `down',
+`unauthorized', `unsupported' or `error'.")
 (defvar ecoin-llama--props nil "Plist parsed from the last /props answer.")
 (defvar ecoin-llama--last-ok nil "`float-time' of the last successful contact.")
 (defvar ecoin-llama--last-error nil "Text of the last failure.")
@@ -194,6 +199,7 @@ Lower than for a user request because a prefetch holds the single flight."
 (defvar ecoin-llama--config-failed nil "Non-nil while the state is a config error.")
 (defvar ecoin-llama--last-key nil "Last resolved API key, to notice changes.")
 (defvar ecoin-llama--last-model nil "Last `ecoin-llama-model', to notice changes.")
+(defvar ecoin-llama--last-url nil "Last `ecoin-llama-url', to notice changes.")
 (defvar ecoin-llama--key-file-cache nil "(FILE MTIME . KEY) of the last key file read.")
 (defvar ecoin-llama--inflight nil "The `ecoin-llama--job' being served.")
 (defvar ecoin-llama--queued nil "The newest job waiting for the one in flight.")
@@ -216,6 +222,7 @@ Lower than for a user request because a prefetch holds the single flight."
 (defvar ecoin-llama--prev-buffer nil "Buffer that was selected at the last switch.")
 (defvar ecoin-llama--kill-source nil "(BUFFER . TEXT) of the last copy or kill.")
 (defvar ecoin-llama--seen-kill nil "The `kill-ring' head the ring timer saw last.")
+(defvar ecoin-llama--kill-head nil "The `kill-ring' head before the current command.")
 (defvar ecoin-llama--last-ring nil "(RING . BUFFER) of the latest completion request.")
 (defvar ecoin-llama--warmed nil "Id of the extra context the last warm-up carried.")
 (defvar ecoin-llama--last-warmup nil "Plist (:chunks :chars :ms) of the last warm-up.")
@@ -227,18 +234,22 @@ Lower than for a user request because a prefetch holds the single flight."
   warmup                                ; fills the server's KV cache only
   ring                                  ; the `ecoin-llama--ring' it sends
   extra                                 ; the `input_extra' vector it sent
+  ghost                                 ; the text a prefetch assumes accepted
   sent                                  ; `float-time' of the send
   waited)                               ; queued behind another request
 
-(defun ecoin-llama--reset (&optional keep-warned)
-  "Forget the server state, backoff and requests; keep the warning if KEEP-WARNED."
+(defun ecoin-llama--drop-queued ()
+  "Forget the queued job, if any."
+  (when ecoin-llama--queued
+    (setf (ecoin-llama--job-done ecoin-llama--queued) t)
+    (setq ecoin-llama--queued nil)))
+
+(defun ecoin-llama--reset-server ()
+  "Forget what belongs to the server: requests, state, errors and cached answers."
   (when ecoin-llama--inflight (ecoin-llama--abort ecoin-llama--inflight))
-  (when ecoin-llama--queued (setf (ecoin-llama--job-done ecoin-llama--queued) t))
+  (ecoin-llama--drop-queued)
   (when ecoin-llama--retry-timer (cancel-timer ecoin-llama--retry-timer))
   (when ecoin-llama--prefetch-timer (cancel-timer ecoin-llama--prefetch-timer))
-  (when ecoin-llama--ring-timer (cancel-timer ecoin-llama--ring-timer))
-  (when ecoin-llama--switch-timer (cancel-timer ecoin-llama--switch-timer))
-  (clrhash ecoin-llama--rings)
   (ecoin-llama--cache-clear)
   (setq ecoin-llama--state 'unknown
         ecoin-llama--props nil
@@ -252,22 +263,32 @@ Lower than for a user request because a prefetch holds the single flight."
         ecoin-llama--last-key nil
         ecoin-llama--key-file-cache nil
         ecoin-llama--inflight nil
-        ecoin-llama--queued nil
         ecoin-llama--retry-timer nil
         ecoin-llama--prefetch-timer nil
-        ecoin-llama--ring-timer nil
-        ecoin-llama--switch-timer nil
         ecoin-llama--halvings 0
-        ecoin-llama--prev-buffer nil
-        ecoin-llama--kill-source nil
-        ecoin-llama--seen-kill nil
-        ecoin-llama--last-ring nil
         ecoin-llama--warmed nil
         ecoin-llama--last-warmup nil
-        ecoin-llama--last-activity nil
         ecoin-llama--last-timings nil)
-  (unless keep-warned (setq ecoin-llama--warned-loopback nil))
   (force-mode-line-update t))
+
+(defun ecoin-llama--reset (&optional keep-warned)
+  "Forget server and editor state; keep the loopback warning if KEEP-WARNED."
+  (ecoin-llama--reset-server)
+  (when ecoin-llama--ring-timer (cancel-timer ecoin-llama--ring-timer))
+  (when ecoin-llama--switch-timer (cancel-timer ecoin-llama--switch-timer))
+  (clrhash ecoin-llama--rings)
+  (setq ecoin-llama--ring-timer nil
+        ecoin-llama--switch-timer nil
+        ecoin-llama--prev-buffer nil
+        ecoin-llama--kill-source nil
+        ecoin-llama--kill-head nil
+        ecoin-llama--seen-kill nil
+        ecoin-llama--last-ring nil
+        ecoin-llama--last-activity nil)
+  ;; The URL goes with the warning, so a restart still notices a new host.
+  (unless keep-warned
+    (setq ecoin-llama--warned-loopback nil
+          ecoin-llama--last-url nil)))
 
 (defun ecoin-llama--in-backoff-p ()
   "Non-nil while no automatic request may be sent."
@@ -292,20 +313,21 @@ a /props that answers while /infill keeps failing cannot reset them."
   (setq ecoin-llama--state state)
   (when (and message (not (equal (cons state message) ecoin-llama--announced)))
     (setq ecoin-llama--announced (cons state message))
-    (message "%s" message))
+    (ecoin--message "%s" message))
   (force-mode-line-update t))
 
 (defun ecoin-llama--note-success ()
   "The server completed a request: it is ready, and past failures are over."
   (setq ecoin-llama--backoff nil
-        ecoin-llama--announced nil)
+        ecoin-llama--announced nil
+        ecoin-llama--last-error nil)
   (ecoin-llama--set-state 'ready))
 
 (defun ecoin-llama--note-once (key message)
   "Show MESSAGE the first time KEY is seen this session."
   (unless (memq key ecoin-llama--noted)
     (push key ecoin-llama--noted)
-    (message "%s" message)))
+    (ecoin--message "%s" message)))
 
 (defun ecoin-llama--config-error (text)
   "Report the configuration problem TEXT once; it clears when the config is fixed."
@@ -314,7 +336,7 @@ a /props that answers while /infill keeps failing cannot reset them."
         ecoin-llama--last-error text)
   (unless (equal ecoin-llama--announced (cons 'error text))
     (setq ecoin-llama--announced (cons 'error text))
-    (message "%s" text))
+    (ecoin--message "%s" text))
   (force-mode-line-update t))
 
 (defun ecoin-llama--clear-failure ()
@@ -356,6 +378,13 @@ a /props that answers while /infill keeps failing cannot reset them."
                           (buffer-string))))))
     (cddr ecoin-llama--key-file-cache)))
 
+(defun ecoin-llama--file-name-like-p (string)
+  "Non-nil if STRING is meant as a file name rather than as a key."
+  (or (string-prefix-p "~/" string)
+      (and (string-prefix-p "/" string)
+           (let ((dir (file-name-directory string)))
+             (and (not (equal dir "/")) (file-directory-p dir))))))
+
 (defun ecoin-llama--api-key ()
   "Return the trimmed API key, or nil for none.  Never include it in messages."
   (let* ((setting ecoin-llama-api-key)
@@ -365,53 +394,61 @@ a /props that answers while /infill keeps failing cannot reset them."
                      ;; Not against `default-directory': in a TRAMP buffer that
                      ;; would stat a remote host on every request.
                      (let ((file (expand-file-name setting "~/")))
-                       (if (and (file-readable-p file)
-                                (not (file-directory-p file)))
-                           (ecoin-llama--key-from-file file)
-                         setting)))
-                    (t (user-error "ecoin: ecoin-llama-api-key is invalid")))))
+                       (cond ((and (file-readable-p file)
+                                   (not (file-directory-p file)))
+                              (ecoin-llama--key-from-file file))
+                             ((ecoin-llama--file-name-like-p setting)
+                              (user-error
+                               "the file named by `ecoin-llama-api-key' is not readable"))
+                             (t setting))))
+                    (t (user-error "ecoin-llama-api-key is invalid")))))
     (when raw
       (unless (stringp raw)
-        (user-error "ecoin: ecoin-llama-api-key must give a string"))
+        (user-error "ecoin-llama-api-key must give a string"))
       (let ((key (string-trim raw)))
         ;; Anything but printable ASCII would corrupt or split the header.
         (when (string-match-p "[^ -~]" key)
           (user-error
-           "ecoin: the llama API key must be printable ASCII on one line"))
+           "the llama API key must be printable ASCII on one line"))
         (unless (string-empty-p key) key)))))
 
-(defun ecoin-llama--sync-model ()
-  "Reset the server state if `ecoin-llama-model' changed; signal if it is invalid.
-Cached completions, the warm-up and /props belong to the previous model."
-  (let ((model ecoin-llama-model))
+(defun ecoin-llama--sync-settings ()
+  "Reset the server state if the model or URL changed; signal on an invalid model.
+Cached completions, the warm-up and /props belong to the previous server."
+  (let ((model ecoin-llama-model)
+        (url ecoin-llama-url))
     (when (and model (not (and (stringp model) (not (string-blank-p model)))))
-      (user-error "ecoin: ecoin-llama-model must be nil or a non-blank string"))
-    (unless (equal model ecoin-llama--last-model)
-      (ecoin-llama--reset t)
-      (setq ecoin-llama--last-model model))))
+      (user-error "ecoin-llama-model must be nil or a non-blank string"))
+    (let ((moved (and ecoin-llama--last-url
+                      (not (equal url ecoin-llama--last-url)))))
+      (when (or moved (not (equal model ecoin-llama--last-model)))
+        (ecoin-llama--reset-server))
+      (when moved (setq ecoin-llama--warned-loopback nil))
+      (setq ecoin-llama--last-model model
+            ecoin-llama--last-url url))))
 
 (defun ecoin-llama--target ()
   "Return the `ecoin-llama--target' for the current settings.
 Signal a `user-error' when the URL, the key or the model cannot be used."
   (let ((url ecoin-llama-url))
     (unless (and (stringp url) (string-match ecoin-llama--url-regexp url))
-      (user-error "ecoin: ecoin-llama-url is not a valid http URL"))
+      (user-error "ecoin-llama-url is not a valid http URL"))
     (when (equal (match-string 1 url) "https")
-      (user-error "ecoin: https is not supported; use an http ecoin-llama-url"))
+      (user-error "https is not supported; use an http ecoin-llama-url"))
     (let* ((raw-host (match-string 2 url))
            (bracketed (string-prefix-p "[" raw-host))
            (host (if bracketed (substring raw-host 1 -1) raw-host))
            (port (if-let* ((p (match-string 3 url))) (string-to-number p) 80))
            (base (string-trim-right (or (match-string 4 url) "") "/+"))
            ;; Before the key: a reset forgets `ecoin-llama--last-key'.
-           (_ (ecoin-llama--sync-model))
+           (_ (ecoin-llama--sync-settings))
            (key (ecoin-llama--api-key)))
       (when (and ecoin-llama-warn-non-loopback
                  (not ecoin-llama--warned-loopback)
                  (not (ecoin-llama--loopback-p host)))
         (setq ecoin-llama--warned-loopback t)
-        (message "ecoin: %s is not a loopback address; code goes there over plain HTTP"
-                 host))
+        (ecoin--message "%s is not a loopback address; code goes there over plain HTTP"
+                        host))
       (unless (equal key ecoin-llama--last-key)
         (when (eq ecoin-llama--state 'unauthorized) (ecoin-llama--clear-failure))
         (setq ecoin-llama--last-key key))
@@ -504,8 +541,16 @@ Emacs 28 and 29, and concatenating that would make the request multibyte."
   "Close CONN's socket and kill its buffer without running any callback."
   (when-let* ((proc (ecoin-llama--conn-process conn)))
     (set-process-filter proc #'ignore)
-    (set-process-sentinel proc #'ignore)
-    (delete-process proc))
+    (if (eq (process-status proc) 'connect)
+        ;; Deleting while the asynchronous host lookup finishes can hang Emacs.
+        (progn
+          ;; Killing the connection's buffer would delete an attached process.
+          (set-process-buffer proc nil)
+          (set-process-sentinel proc (lambda (p _event)
+                                       (set-process-sentinel p #'ignore)
+                                       (delete-process p))))
+      (set-process-sentinel proc #'ignore)
+      (delete-process proc)))
   (when (buffer-live-p (ecoin-llama--conn-buffer conn))
     (let ((kill-buffer-query-functions nil))
       (kill-buffer (ecoin-llama--conn-buffer conn))))
@@ -524,7 +569,7 @@ Emacs 28 and 29, and concatenating that would make the request multibyte."
     (ecoin-llama--http-dispose conn)
     (condition-case err
         (funcall (ecoin-llama--conn-callback conn) result)
-      (error (ecoin--log "http callback: %s" (car err))))))
+      (error (ecoin--log "http callback: %s" (ecoin--error-text err))))))
 
 (defun ecoin-llama--decode-chunked (bytes)
   "Return the body of the chunked BYTES, or nil if the last chunk is missing."
@@ -619,17 +664,41 @@ once, unless the returned connection is cancelled."
   (when (eq job ecoin-llama--inflight) (setq ecoin-llama--inflight nil)))
 
 (defun ecoin-llama--finish (job)
-  "Mark JOB served; the retry timer starts the next one."
+  "Mark JOB served; a timer starts the next one at once."
   (setf (ecoin-llama--job-done job) t
         (ecoin-llama--job-conn job) nil)
   (when (eq job ecoin-llama--inflight) (setq ecoin-llama--inflight nil))
-  (when ecoin-llama--queued (ecoin-llama--arm-retry)))
+  (when ecoin-llama--queued (ecoin-llama--arm-retry 0)))
 
-(defun ecoin-llama--arm-retry ()
-  "Make sure the queued job is looked at again soon, without an idle timer."
+(defun ecoin-llama--fail (job reason)
+  "Finish JOB and, unless it was cancelled, tell its callback once why: REASON."
+  (let ((callback (ecoin-llama--job-callback job)))
+    (setf (ecoin-llama--job-callback job) nil)
+    (ecoin-llama--finish job)
+    (when callback
+      (ecoin-llama--call-with-items callback nil reason))))
+
+(defmacro ecoin-llama--ending-on-error (job &rest body)
+  "Run BODY; if it signals, log the error and fail JOB, which would stay stuck."
+  (declare (indent 1) (debug t))
+  (let ((err (make-symbol "err"))
+        (text (make-symbol "text")))
+    `(condition-case ,err
+         (progn ,@body)
+       (error (let ((,text (ecoin--error-text ,err)))
+                (ecoin--log "request: %s" ,text)
+                (ecoin-llama--fail ,job ,text))))))
+
+(defun ecoin-llama--arm-retry (&optional delay)
+  "Make sure the queued job is looked at again soon, without an idle timer.
+With DELAY, in seconds, replace an armed timer."
+  (when (and delay ecoin-llama--retry-timer)
+    (cancel-timer ecoin-llama--retry-timer)
+    (setq ecoin-llama--retry-timer nil))
   (unless ecoin-llama--retry-timer
     (setq ecoin-llama--retry-timer
-          (run-with-timer ecoin-llama-retry-delay nil #'ecoin-llama--retry))))
+          (run-with-timer (or delay ecoin-llama-retry-delay) nil
+                          #'ecoin-llama--retry))))
 
 (defun ecoin-llama--retry ()
   "Start the queued job if nothing is in flight."
@@ -653,16 +722,34 @@ once, unless the returned connection is cancelled."
                    (> (count-lines (min a b) (max a b))
                       ecoin-llama-n-suffix))))))))
 
+(defun ecoin-llama--prefetch-serves-p (prefetch job)
+  "Non-nil if the answer of PREFETCH can still serve JOB.
+That is, the text typed since it was sent agrees with the ghost it assumed."
+  (let ((buffer (ecoin-llama--job-buffer prefetch))
+        (from (ecoin-llama--job-point prefetch))
+        (to (ecoin-llama--job-point job))
+        (ghost (ecoin-llama--job-ghost prefetch)))
+    (and (eq buffer (ecoin-llama--job-buffer job))
+         (buffer-live-p buffer)
+         (<= from to)
+         (with-current-buffer buffer
+           (save-restriction
+             (widen)
+             (and (<= to (point-max))
+                  (string-prefix-p (buffer-substring-no-properties
+                                    from (min to (+ from (length ghost))))
+                                   ghost)))))))
+
 (defun ecoin-llama--submit (job)
   "Start JOB now, or queue it behind the request in flight."
   (when-let* ((cur ecoin-llama--inflight))
-    ;; A prefetch is never cancelled by a trigger; the trigger waits for it.
-    (when (and (not (ecoin-llama--background-job-p cur))
-               (ecoin-llama--far-p cur job))
+    ;; A warm-up is never cancelled by a trigger; the trigger waits for it.
+    (when (cond ((ecoin-llama--job-prefetch cur)
+                 (not (ecoin-llama--prefetch-serves-p cur job)))
+                ((not (ecoin-llama--job-warmup cur))
+                 (ecoin-llama--far-p cur job)))
       (ecoin-llama--abort cur)))
-  (when ecoin-llama--queued
-    (setf (ecoin-llama--job-done ecoin-llama--queued) t
-          ecoin-llama--queued nil))
+  (ecoin-llama--drop-queued)
   (if ecoin-llama--inflight
       (progn (setf (ecoin-llama--job-waited job) t)
              (setq ecoin-llama--queued job)
@@ -691,7 +778,7 @@ once, unless the returned connection is cancelled."
     (ecoin-llama--finish job))
    ;; A job that waited out a failure must not probe before the backoff ends.
    ((and (not (ecoin-llama--job-manual job)) (ecoin-llama--in-backoff-p))
-    (setf (ecoin-llama--job-done job) t))
+    (ecoin-llama--fail job ecoin-llama--last-error))
    (t
     (setq ecoin-llama--inflight job)
     (if (ecoin-llama--needs-probe-p)
@@ -705,38 +792,45 @@ once, unless the returned connection is cancelled."
   (let ((msg (plist-get (plist-get body :error) :message)))
     (if (stringp msg) (truncate-string-to-width msg 200 nil nil "...") "")))
 
+(defun ecoin-llama--context-exceeded (job)
+  "Handle a \"context exceeded\" answer to JOB's request; return the reason."
+  (ecoin-llama--note-success)
+  ;; Only extra context can be shrunk; the prefix and suffix are capped.
+  (when (and job (> (length (ecoin-llama--job-extra job)) 0))
+    (cl-incf ecoin-llama--halvings))
+  (let* ((halved (> ecoin-llama--halvings 0))
+         (text (if halved
+                   "llama server ran out of context; halving the extra context"
+                 "llama server ran out of context; no completion")))
+    (ecoin-llama--note-once (if halved 'context-halved 'context) text)
+    text))
+
 (defun ecoin-llama--http-failure (status body &optional job)
-  "Update the state for an unsuccessful STATUS with parsed BODY of JOB's request."
+  "Update the state for an unsuccessful STATUS with parsed BODY of JOB's request.
+Return the reason, plain text."
   (let ((msg (ecoin-llama--error-message body)))
-    (pcase status
-      (501 (ecoin-llama--set-state
-            'unsupported
-            (format "ecoin: model at %s has no FIM tokens; load a FIM model or set `ecoin-backend'"
-                    ecoin-llama-url)))
-      (401 (ecoin-llama--set-state
-            'unauthorized
-            "ecoin: llama server rejected the API key; check `ecoin-llama-api-key'"))
-      (503 (ecoin-llama--set-state
-            'loading "ecoin: llama server is loading a model"))
-      ((and 500 (guard (string-match-p "Context size has been exceeded" msg)))
-       (ecoin-llama--note-success)
-       ;; Only extra context can be shrunk; the prefix and suffix are capped.
-       (when (and job (> (length (ecoin-llama--job-extra job)) 0))
-         (cl-incf ecoin-llama--halvings))
-       (if (> ecoin-llama--halvings 0)
-           (ecoin-llama--note-once
-            'context-halved
-            "ecoin: llama server ran out of context; halving the extra context")
-         (ecoin-llama--note-once
-          'context "ecoin: llama server ran out of context; no completion")))
-      (_ (ecoin-llama--set-state
-          'error (format "ecoin: llama server answered %d%s" status
-                         (if (string-empty-p msg) "" (concat ": " msg))))))))
+    (if (and (eql status 500)
+             (string-match-p "Context size has been exceeded" msg))
+        (ecoin-llama--context-exceeded job)
+      (pcase status
+        (501 (ecoin-llama--set-state
+              'unsupported
+              (format "model at %s has no FIM tokens; load a FIM model or set `ecoin-backend'"
+                      ecoin-llama-url)))
+        (401 (ecoin-llama--set-state
+              'unauthorized
+              "llama server rejected the API key; check `ecoin-llama-api-key'"))
+        (503 (ecoin-llama--set-state
+              'loading "llama server is loading a model"))
+        (_ (ecoin-llama--set-state
+            'error (format "llama server answered %d%s" status
+                           (if (string-empty-p msg) "" (concat ": " msg))))))
+      ecoin-llama--last-error)))
 
 (defun ecoin-llama--down ()
   "Record that the server cannot be reached."
   (ecoin-llama--set-state
-   'down (format "ecoin: llama server unreachable at %s" ecoin-llama-url)))
+   'down (format "llama server unreachable at %s" ecoin-llama-url)))
 
 (defun ecoin-llama--props-path ()
   "The path to probe: /props, for the configured model if there is one."
@@ -749,6 +843,7 @@ once, unless the returned connection is cancelled."
 (defconst ecoin-llama--router-not-loaded "model is not loaded")
 (defconst ecoin-llama--router-not-found-regexp "\\`model '.*' not found\\'")
 (defconst ecoin-llama--router-role "router")
+(defconst ecoin-llama--loading-format "loading %s on the llama server...")
 
 (defun ecoin-llama--probe-router-answer (status body)
   "Classify a router's 400 for the set model: `not-loaded', `not-found' or nil."
@@ -758,53 +853,62 @@ once, unless the returned connection is cancelled."
             ((string-match-p ecoin-llama--router-not-found-regexp msg)
              'not-found)))))
 
+(defun ecoin-llama--on-props (job result next)
+  "Handle RESULT of JOB's /props request; call NEXT with JOB if it may go on."
+  (setf (ecoin-llama--job-conn job) nil)
+  (let* ((status (plist-get result :status))
+         (router (ecoin-llama--probe-router-answer
+                  status (plist-get result :body))))
+    (cond
+     ((null status)
+      (ecoin-llama--down)
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     ((eq router 'not-loaded)
+      (ecoin-llama--set-state
+       'sleeping (format ecoin-llama--loading-format ecoin-llama-model))
+      ;; Only a user's request may make the router load the model.
+      (if (ecoin-llama--job-callback job)
+          (funcall next job)
+        (ecoin-llama--finish job)))
+     ((eq router 'not-found)
+      (ecoin-llama--set-state
+       'error (format "llama server has no model %s; check `ecoin-llama-model'"
+                      ecoin-llama-model))
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     ((/= status 200)
+      (ecoin-llama--fail
+       job (ecoin-llama--http-failure status (plist-get result :body))))
+     ((and (null ecoin-llama-model)
+           (equal (plist-get (plist-get result :body) :role)
+                  ecoin-llama--router-role))
+      (ecoin-llama--set-state
+       'error (format "%s is a llama.cpp router; set `ecoin-llama-model'"
+                      ecoin-llama-url))
+      (ecoin-llama--fail job ecoin-llama--last-error))
+     (t
+      (let ((props (plist-get result :body)))
+        (setq ecoin-llama--props props)
+        (ecoin-llama--set-state
+         (if (plist-get props :is_sleeping) 'sleeping 'ready)))
+      ;; A background request must not wake a server that went to sleep.
+      (if (or (ecoin-llama--job-callback job)
+              (if (ecoin-llama--background-job-p job)
+                  (eq ecoin-llama--state 'ready)
+                ;; A cancelled request's timeout is still reported; not resent.
+                (eq next #'ecoin-llama--after-timeout)))
+          (funcall next job)
+        (ecoin-llama--finish job))))))
+
 (defun ecoin-llama--probe (job next)
   "GET /props for JOB, then call NEXT with JOB if the server answers."
-  (setf (ecoin-llama--job-conn job)
-        (ecoin-llama--http
-         (ecoin-llama--job-target job) "GET" (ecoin-llama--props-path) nil
-         ecoin-llama-request-timeout
-         (lambda (result)
-           (setf (ecoin-llama--job-conn job) nil)
-           (let* ((status (plist-get result :status))
-                  (router (ecoin-llama--probe-router-answer
-                           status (plist-get result :body))))
-             (cond
-              ((null status) (ecoin-llama--down) (ecoin-llama--finish job))
-              ((eq router 'not-loaded)
-               (ecoin-llama--set-state
-                'sleeping (format "ecoin: loading %s on the llama server..."
-                                  ecoin-llama-model))
-               ;; Only a user's request may make the router load the model.
-               (if (ecoin-llama--job-callback job)
-                   (funcall next job)
-                 (ecoin-llama--finish job)))
-              ((eq router 'not-found)
-               (ecoin-llama--set-state
-                'error (format "ecoin: llama server has no model %s; check `ecoin-llama-model'"
-                               ecoin-llama-model))
-               (ecoin-llama--finish job))
-              ((/= status 200)
-               (ecoin-llama--http-failure status (plist-get result :body))
-               (ecoin-llama--finish job))
-              ((and (null ecoin-llama-model)
-                    (equal (plist-get (plist-get result :body) :role)
-                           ecoin-llama--router-role))
-               (ecoin-llama--set-state
-                'error (format "ecoin: %s is a llama.cpp router; set `ecoin-llama-model'"
-                               ecoin-llama-url))
-               (ecoin-llama--finish job))
-              (t
-               (let ((props (plist-get result :body)))
-                 (setq ecoin-llama--props props)
-                 (ecoin-llama--set-state
-                  (if (plist-get props :is_sleeping) 'sleeping 'ready)))
-               ;; A background request must not wake a server that went to sleep.
-               (if (or (ecoin-llama--job-callback job)
-                       (and (ecoin-llama--background-job-p job)
-                            (eq ecoin-llama--state 'ready)))
-                   (funcall next job)
-                 (ecoin-llama--finish job)))))))))
+  (ecoin-llama--ending-on-error job
+    (setf (ecoin-llama--job-conn job)
+          (ecoin-llama--http
+           (ecoin-llama--job-target job) "GET" (ecoin-llama--props-path) nil
+           ecoin-llama-request-timeout
+           (lambda (result)
+             (ecoin-llama--ending-on-error job
+               (ecoin-llama--on-props job result next)))))))
 
 (defun ecoin-llama--alternatives (job)
   "Number of completions to ask for in JOB."
@@ -814,9 +918,8 @@ once, unless the returned connection is cancelled."
     1))
 
 (defconst ecoin-llama--response-fields
-  ["content" "stop_type" "truncated" "tokens_cached" "timings/prompt_n"
-   "timings/prompt_ms" "timings/predicted_n" "timings/predicted_ms"
-   "timings/cache_n"]
+  ["content" "timings/prompt_n" "timings/prompt_ms" "timings/predicted_n"
+   "timings/predicted_ms" "timings/cache_n"]
   "Fields of the /infill answer that ecoin reads.")
 
 (defconst ecoin-llama--forbidden-fields '(:t_max_prompt_ms :n_cache_reuse :model)
@@ -870,26 +973,39 @@ once, unless the returned connection is cancelled."
              do (setq extra (append extra (list key value))))
     (append body extra)))
 
+(defun ecoin-llama--timeout (job)
+  "Seconds JOB's /infill request may take."
+  (if (ecoin-llama--job-waking job)
+      ecoin-llama-wake-timeout
+    ecoin-llama-request-timeout))
+
 (defun ecoin-llama--send (job)
   "Send JOB's completion request."
-  (let ((wake (eq ecoin-llama--state 'sleeping))
-        (extra (ecoin-llama--ring-extra (ecoin-llama--job-ring job))))
-    ;; The key of the answer is the extra context that was really sent.
-    (setf (ecoin-llama--job-extra job) (car extra)
-          (ecoin-llama--job-sent job) (float-time)
-          ecoin-llama--warmed (cdr extra))
-    (when (ecoin-llama--job-ctx job)
-      (setf (ecoin-llama--job-ctx job)
-            (ecoin-llama--ctx-with-id (ecoin-llama--job-ctx job) (cdr extra))))
-    (when wake
-      (setf (ecoin-llama--job-waking job) t)
-      (ecoin-llama--set-state 'sleeping "ecoin: waking llama server..."))
-    (setf (ecoin-llama--job-conn job)
-          (ecoin-llama--http
-           (ecoin-llama--job-target job) "POST" ecoin-llama--path-infill
-           (ecoin-llama--request-body job)
-           (if wake ecoin-llama-wake-timeout ecoin-llama-request-timeout)
-           (lambda (result) (ecoin-llama--on-infill job result))))))
+  (ecoin-llama--ending-on-error job
+    (let ((wake (eq ecoin-llama--state 'sleeping))
+          (extra (ecoin-llama--ring-extra (ecoin-llama--job-ring job))))
+      ;; The key of the answer is the extra context that was really sent.
+      (setf (ecoin-llama--job-extra job) (car extra)
+            (ecoin-llama--job-sent job) (float-time)
+            ecoin-llama--warmed (cdr extra))
+      (when (ecoin-llama--job-ctx job)
+        (setf (ecoin-llama--job-ctx job)
+              (ecoin-llama--ctx-with-id (ecoin-llama--job-ctx job) (cdr extra))))
+      (when wake
+        (setf (ecoin-llama--job-waking job) t)
+        ;; Loading a router's model was just announced; say it once.
+        (unless (equal ecoin-llama--announced
+                       (cons 'sleeping (format ecoin-llama--loading-format
+                                               ecoin-llama-model)))
+          (ecoin-llama--set-state 'sleeping "waking llama server...")))
+      (setf (ecoin-llama--job-conn job)
+            (ecoin-llama--http
+             (ecoin-llama--job-target job) "POST" ecoin-llama--path-infill
+             (ecoin-llama--request-body job)
+             (ecoin-llama--timeout job)
+             (lambda (result)
+               (ecoin-llama--ending-on-error job
+                 (ecoin-llama--on-infill job result))))))))
 
 (defun ecoin-llama--on-infill (job result)
   "Handle RESULT of JOB's /infill request."
@@ -900,26 +1016,38 @@ once, unless the returned connection is cancelled."
      ((eq error 'timeout)
       ;; A slow answer is not proof of a dead server; ask /props.
       (ecoin-llama--probe job #'ecoin-llama--after-timeout))
-     (error (ecoin-llama--down) (ecoin-llama--finish job))
+     (error
+      (ecoin-llama--down)
+      (ecoin-llama--fail job ecoin-llama--last-error))
      ((= status 200)
       (ecoin-llama--note-success)
       (if (ecoin-llama--job-warmup job)
           (ecoin-llama--note-warmup job)
         (ecoin-llama--deliver job (plist-get result :body)))
       (ecoin-llama--finish job))
-     (t (ecoin-llama--http-failure status (plist-get result :body) job)
-        (ecoin-llama--finish job)))))
+     (t (ecoin-llama--fail
+         job (ecoin-llama--http-failure status (plist-get result :body) job))))))
 
 (defun ecoin-llama--after-timeout (job)
   "The server answered /props after JOB's request timed out."
-  (if (and (eq ecoin-llama--state 'sleeping)
-           (not (ecoin-llama--job-waking job))
-           (not (ecoin-llama--background-job-p job)))
-      (ecoin-llama--send job)
+  (cond
+   ((ecoin-llama--background-job-p job)
     (when (eq ecoin-llama--state 'sleeping)
-      (ecoin-llama--set-state
-       'error "ecoin: llama server did not wake up in time"))
-    (ecoin-llama--finish job)))
+      (ecoin-llama--set-state 'error "llama server did not wake up in time"))
+    (ecoin-llama--finish job))
+   ((eq ecoin-llama--state 'sleeping)
+    (cond ((not (ecoin-llama--job-callback job)) (ecoin-llama--finish job))
+          ((not (ecoin-llama--job-waking job)) (ecoin-llama--send job))
+          (t (ecoin-llama--set-state 'error "llama server did not wake up in time")
+             (ecoin-llama--fail job ecoin-llama--last-error))))
+   (t
+    (let ((seconds (ecoin-llama--timeout job)))
+      (setq ecoin-llama--last-error (format "no completion within %s s" seconds))
+      (ecoin-llama--note-once
+       'slow
+       (format "llama server did not answer within %s s; raise `ecoin-llama-request-timeout' or lower `ecoin-llama-n-prefix'"
+               seconds))
+      (ecoin-llama--fail job ecoin-llama--last-error)))))
 
 (defun ecoin-llama--contents (body)
   "The completion strings in the parsed /infill answer BODY."
@@ -964,13 +1092,12 @@ once, unless the returned connection is cancelled."
          (seq-filter (lambda (c) (string-match-p "[^ \t\n]" c))
                      (ecoin-llama--contents body))
        (ecoin-llama--contents body)))
-    (when (and callback (buffer-live-p buffer))
+    (when (and callback
+               (ecoin--unchanged-p buffer (ecoin-llama--job-point job)
+                                   (ecoin-llama--job-tick job)))
       (with-current-buffer buffer
-        (when (and (= (point) (ecoin-llama--job-point job))
-                   (= (buffer-chars-modified-tick) (ecoin-llama--job-tick job)))
-          (condition-case err
-              (funcall callback (ecoin-llama--items (ecoin-llama--contents body)))
-            (error (ecoin--log "deliver: %s" (car err)))))))))
+        (ecoin-llama--call-with-items
+         callback (ecoin-llama--items (ecoin-llama--contents body)))))))
 
 ;;;; Context
 
@@ -996,46 +1123,70 @@ once, unless the returned connection is cancelled."
   "Return the /infill context around point as a plist.
 With INSERTION, a string, build it as if INSERTION were inserted at point and
 point were after it; the buffer is not changed.
-Keys: :prefix :middle :suffix :n-indent :text-before :text-after."
+Keys: :prefix :middle :suffix :n-indent."
   (save-restriction
     (widen)
     (save-excursion
       (let* ((inhibit-field-text-motion t)
+             (max-prefix ecoin-llama-max-prefix-chars)
+             (max-suffix ecoin-llama-max-suffix-chars)
              (pt (point))
              (bol (progn (forward-line 0) (point)))
              (eol (line-end-position))
-             (head (concat (buffer-substring-no-properties bol pt) insertion))
+             ;; One char over each cap is enough to tell that it was cut.
+             (from (max bol (- pt max-prefix 1)))
+             (head (concat (buffer-substring-no-properties from pt) insertion))
              ;; Complete lines of the insertion join the lines above; the
              ;; last one is the line point is on.
              (parts (split-string head "\n"))
              (text-before (car (last parts)))
+             (long-before (> (length text-before) max-prefix))
              (extra (last (butlast parts) ecoin-llama-n-prefix))
-             (text-after (buffer-substring-no-properties pt eol))
+             (text-after (buffer-substring-no-properties
+                          pt (min eol (+ pt max-suffix 1))))
+             (long-after (> (length text-after) max-suffix))
              (line (concat text-before text-after))
-             (blank (string-match-p "\\`[ \t]*\\'" line))
-             (above (concat
-                     (buffer-substring-no-properties
-                      (progn (forward-line (- (max 0 (- ecoin-llama-n-prefix
-                                                        (length extra)))))
-                             (point))
-                      bol)
-                     (mapconcat (lambda (l) (concat l "\n")) extra "")))
-             (below (buffer-substring-no-properties
-                     (progn (goto-char eol) (forward-line 1) (point))
-                     (progn (forward-line ecoin-llama-n-suffix) (point)))))
-        (when (and (> (length below) 0)
-                   (not (string-suffix-p "\n" below)))
-          (setq below (concat below "\n")))
-        (list :prefix (ecoin-llama--cut-top above ecoin-llama-max-prefix-chars)
-              :middle (if blank "" text-before)
-              :suffix (concat text-after "\n"
-                              (ecoin-llama--cut-bottom
-                               below ecoin-llama-max-suffix-chars))
-              :n-indent (if blank 0
-                          (string-match "\\`[ \t]*" line)
-                          (match-end 0))
-              :text-before text-before
-              :text-after text-after)))))
+             (blank (and (not long-before) (not long-after)
+                         (string-match-p "\\`[ \t]*\\'" line)))
+             (above
+              (unless long-before
+                (let ((start (progn (forward-line (- (max 0 (- ecoin-llama-n-prefix
+                                                               (length extra)))))
+                                    (point))))
+                  (concat (buffer-substring-no-properties
+                           (max start (- bol max-prefix 1)) bol)
+                          (mapconcat (lambda (l) (concat l "\n")) extra "")))))
+             (below
+              (unless long-after
+                (let* ((start (progn (goto-char eol) (forward-line 1) (point)))
+                       (end (progn (forward-line ecoin-llama-n-suffix) (point)))
+                       (text (buffer-substring-no-properties
+                              start (min end (+ start max-suffix 1)))))
+                  (if (or (string-empty-p text) (string-suffix-p "\n" text))
+                      text
+                    (concat text "\n"))))))
+        (list :prefix (if long-before
+                          ""
+                        (ecoin--json-safe
+                         (ecoin-llama--cut-top above max-prefix)))
+              :middle (cond (blank "")
+                            (long-before
+                             (ecoin--json-safe
+                              (substring text-before (- max-prefix))))
+                            (t (ecoin--json-safe text-before)))
+              :suffix (ecoin--json-safe
+                       (if long-after
+                           (substring text-after 0 max-suffix)
+                         (concat text-after "\n"
+                                 (ecoin-llama--cut-bottom below max-suffix))))
+              :n-indent (cond (blank 0)
+                              ;; The copy of the line lost its indentation.
+                              ((and (> from bol) (null (cdr parts)))
+                               (goto-char bol)
+                               (skip-chars-forward " \t" pt)
+                               (- (point) bol))
+                              (t (string-match "\\`[ \t]*" line)
+                                 (match-end 0))))))))
 
 ;;;; Post-processing
 
@@ -1048,9 +1199,17 @@ Keys: :prefix :middle :suffix :n-indent :text-before :text-after."
           "\\|endfor\\|endwhile\\|endfunction\\|end;\\|end,\\)[ \t]*\\'")
   "A line that only closes a block.")
 
-(defconst ecoin-llama--repeat-regexps
-  '("\\(.\\{3,\\}\\)\\1\\{5,\\}$" "\\(.\\{10,\\}\\)\\1\\{3,\\}$")
-  "Degenerate repetition at the end of a line (Tabby).")
+(defun ecoin-llama--repetitive-p (line)
+  "Non-nil if LINE ends in a degenerate repetition (the Tabby rules).
+That is, 3 or more chars 6 times, or 10 or more chars 4 times."
+  (let ((n (length line)))
+    (cl-loop for unit from 3 to (/ n 4)
+             for start = (- n (* unit (if (< unit 10) 6 4)))
+             ;; The tail has period UNIT if it equals itself shifted by UNIT.
+             thereis (and (>= start 0)
+                          (eq t (compare-strings line start (- n unit)
+                                                 line (+ start unit) n
+                                                 case-fold-search))))))
 
 (defun ecoin-llama--lines-after (n)
   "The N lines below the current one, without newlines."
@@ -1153,52 +1312,45 @@ as when FIRST is a(b) and AFTER is the auto-paired closer."
 
 (defun ecoin-llama--replaces-closers-p (before ghost after)
   "Non-nil if GHOST already carries the closers of AFTER that auto-pairing added.
-That is, BEFORE+GHOST+AFTER is unbalanced for each closer or quote in AFTER
-while BEFORE+GHOST is balanced.  AFTER must hold nothing but closers."
+That is, for each closer or quote in AFTER, BEFORE is unbalanced, BEFORE+GHOST
+is balanced and BEFORE+GHOST+AFTER is not.  AFTER must hold nothing but closers."
   (let ((chars (seq-filter (lambda (c) (or (memq c ecoin-llama--quote-chars)
                                            (rassq c ecoin-llama--bracket-pairs)))
                            (seq-uniq (string-to-list after)))))
     (and chars
          (string-match-p ecoin-llama-line-suffix-regexp after)
          (cl-every (lambda (c)
-                     (and (ecoin-llama--char-balanced-p (concat before ghost) c)
+                     ;; Balanced already: the closer belongs to a line above.
+                     (and (not (ecoin-llama--char-balanced-p before c))
+                          (ecoin-llama--char-balanced-p (concat before ghost) c)
                           (not (ecoin-llama--char-balanced-p
                                 (concat before ghost after) c))))
                    chars))))
 
-(defun ecoin-llama--postprocess (content &optional keep-indent)
-  "Turn the raw server CONTENT into ghost text for point, or nil for none.
-See `ecoin-llama--postprocess-replace' for KEEP-INDENT."
-  (car (ecoin-llama--postprocess-replace content keep-indent)))
-
-(defun ecoin-llama--postprocess-replace (content &optional keep-indent)
+(defun ecoin-llama--postprocess-replace (content)
   "Post-process CONTENT into (TEXT . REPLACE-EOL), or nil for no ghost.
 REPLACE-EOL is non-nil when TEXT carries the closers after point, which
-accepting must replace.
-With KEEP-INDENT, put back the indentation removed from a whitespace-only
-line, since the core's dedent step on delivery removes it."
+accepting must replace."
   (let* ((text (replace-regexp-in-string ecoin-llama--leak-regexp "" content t t))
          (rev (reverse (split-string text "\n")))
          (text-before (buffer-substring-no-properties
                        (line-beginning-position) (point)))
          (text-after (buffer-substring-no-properties
                        (point) (line-end-position)))
-         (blank-line (string-blank-p (concat text-before text-after)))
-         (removed "")
          (replace nil))
     (while (and rev (string-blank-p (car rev))) (pop rev))
     (when rev
       (setcar rev (string-trim-right (car rev)))
       (let* ((lines (nreverse rev))
              (next (ecoin-llama--lines-after (+ 200 (length lines)))))
-        (when (and blank-line (string-match "\\`[ \t]+" (car lines)))
-          (let ((k (min (match-end 0) (length text-before))))
-            (setq removed (substring (car lines) 0 k))
-            (setcar lines (substring (car lines) k))))
+        ;; Models often repeat the indentation already before point.
+        (when (and (string-blank-p text-before)
+                   (string-match "\\`[ \t]+" (car lines)))
+          (setcar lines (substring (car lines)
+                                   (min (match-end 0) (length text-before)))))
         (unless (ecoin-llama--discard-p lines text-before text-after next)
           (setq lines (ecoin-llama--cut-repeats lines))
-          (unless (cl-some (lambda (re) (string-match-p re (car (last lines))))
-                           ecoin-llama--repeat-regexps)
+          (unless (ecoin-llama--repetitive-p (car (last lines)))
             (when (string-match-p "[^ \t]" text-after)
               (let ((first (car lines))
                     (tail (string-trim text-after)))
@@ -1216,13 +1368,13 @@ line, since the core's dedent step on delivery removes it."
               (setq lines (ecoin-llama--snip-closers lines next)))
             (let ((out (string-join lines "\n")))
               (when (string-match-p "[^ \t\n]" out)
-                (cons (concat (and keep-indent removed) out) replace)))))))))
+                (cons out replace)))))))))
 
 (defun ecoin-llama--items (contents)
   "Convert raw CONTENTS to `ecoin-item's for point; drop empties and duplicates."
   (let ((seen nil) (items nil))
     (dolist (c contents)
-      (when-let* ((res (ecoin-llama--postprocess-replace c t)))
+      (when-let* ((res (ecoin-llama--postprocess-replace c)))
         (let ((key (string-trim (car res))))
           (unless (member key seen)
             (push key seen)
@@ -1234,16 +1386,19 @@ line, since the core's dedent step on delivery removes it."
 ;;;; Cache
 
 (defconst ecoin-llama--cache-separator "\x1e"
-  "Between the text before point and the suffix in a cache key.")
+  "Between the prefix and the suffix in a cache key.")
 (defconst ecoin-llama--cache-max-contents 3
-  "Raw completions kept per key.")
+  "Raw completions kept per key and middle.")
+(defconst ecoin-llama--cache-max-middles 16
+  "Middles kept per key.")
 (defconst ecoin-llama--cache-shifted-keys 3
   "Keys stored per answer with the first 1..N prefix lines dropped.")
 (defconst ecoin-llama--typed-back-max 128
   "Characters before point the typed-through lookup looks back over.")
 
 (defvar ecoin-llama--cache (make-hash-table :test #'equal)
-  "Key (sha256 of a context) to a list of raw /infill contents, newest first.")
+  "Key (sha256 of prefix and suffix) to a list of (MIDDLE . CONTENTS).
+CONTENTS are raw /infill answers; both lists are newest first.")
 (defvar ecoin-llama--cache-order nil
   "Cache keys, most recently used first.")
 
@@ -1255,14 +1410,14 @@ line, since the core's dedent step on delivery removes it."
 (defconst ecoin-llama--extra-separator "\x1d"
   "Between the extra-context id and the rest of a cache key.")
 
-(defun ecoin-llama--cache-key (before suffix &optional extra-id)
-  "Key of the text BEFORE point (prefix and middle) with SUFFIX after it.
+(defun ecoin-llama--cache-key (prefix suffix &optional extra-id)
+  "Key of the lines PREFIX above point's line with SUFFIX after point.
 EXTRA-ID identifies the extra context the answer was computed with, since
 the server's prompt starts with it; nil (no extra) gives the plain key."
   (secure-hash 'sha256 (encode-coding-string
                         (concat (and extra-id
                                      (concat extra-id ecoin-llama--extra-separator))
-                                before ecoin-llama--cache-separator suffix)
+                                prefix ecoin-llama--cache-separator suffix)
                         'utf-8 t)))
 
 (defun ecoin-llama--cache-touch (key)
@@ -1270,11 +1425,15 @@ the server's prompt starts with it; nil (no extra) gives the plain key."
   (setq ecoin-llama--cache-order
         (cons key (delete key ecoin-llama--cache-order))))
 
-(defun ecoin-llama--cache-put (key contents)
-  "Add CONTENTS, raw strings, under KEY and evict the least recently used."
-  (puthash key (seq-take (seq-uniq (append contents (gethash key ecoin-llama--cache)))
-                         ecoin-llama--cache-max-contents)
-           ecoin-llama--cache)
+(defun ecoin-llama--cache-put (key middle contents)
+  "Add CONTENTS, raw strings, for MIDDLE under KEY; evict the least recently used."
+  (let* ((entries (gethash key ecoin-llama--cache))
+         (old (assoc middle entries))
+         (new (cons middle (seq-take (seq-uniq (append contents (cdr old)))
+                                     ecoin-llama--cache-max-contents))))
+    (puthash key (seq-take (cons new (remove old entries))
+                           ecoin-llama--cache-max-middles)
+             ecoin-llama--cache))
   (ecoin-llama--cache-touch key)
   (while (> (length ecoin-llama--cache-order) (max 1 ecoin-llama-cache-size))
     (remhash (car (last ecoin-llama--cache-order)) ecoin-llama--cache)
@@ -1292,7 +1451,7 @@ a hit survives the prefix window shifting after a newline."
     (when contents
       (while prefix
         (ecoin-llama--cache-put
-         (ecoin-llama--cache-key (concat prefix middle) suffix id) contents)
+         (ecoin-llama--cache-key prefix suffix id) middle contents)
         (let ((nl (and (< n ecoin-llama--cache-shifted-keys)
                        (string-search "\n" prefix))))
           (setq prefix (and nl (substring prefix (1+ nl)))
@@ -1300,80 +1459,100 @@ a hit survives the prefix window shifting after a newline."
 
 (defun ecoin-llama--cache-has-p (ctx)
   "Non-nil if the exact context CTX is cached."
-  (gethash (ecoin-llama--cache-key (concat (plist-get ctx :prefix)
-                                           (plist-get ctx :middle))
-                                   (plist-get ctx :suffix)
-                                   (plist-get ctx :extra-id))
-           ecoin-llama--cache))
+  (assoc (plist-get ctx :middle)
+         (gethash (ecoin-llama--cache-key (plist-get ctx :prefix)
+                                          (plist-get ctx :suffix)
+                                          (plist-get ctx :extra-id))
+                  ecoin-llama--cache)))
 
-(defun ecoin-llama--cache-typed-through (before suffix &optional extra-id)
-  "Items for text BEFORE point (prefix and middle) from an older shorter context.
+(defun ecoin-llama--cache-typed-through (prefix middle suffix &optional extra-id)
+  "Items for MIDDLE after the lines PREFIX from an older shorter context.
 SUFFIX follows point; only answers computed with the same EXTRA-ID count.
 Return the post-processed items of the longest cached remainder that is
 still a ghost, or nil.  The chars typed since are removed from the front."
-  (let ((n (length before)) (candidates nil))
-    (cl-loop for i from 1 to (min ecoin-llama--typed-back-max n)
-             for key = (ecoin-llama--cache-key (substring before 0 (- n i))
-                                               suffix extra-id)
-             for hit = (gethash key ecoin-llama--cache)
-             for typed = (and hit (substring before (- n i)))
-             do (dolist (c hit)
-                  (when (and (string-prefix-p typed c) (> (length c) i))
-                    (push (cons (substring c i) key) candidates))))
+  (let ((head prefix) (rest middle) (candidates nil))
+    ;; Move one line at a time from HEAD to REST, the text a cached middle starts.
+    (while rest
+      (let ((key (ecoin-llama--cache-key head suffix extra-id)))
+        (pcase-dolist (`(,old . ,contents) (gethash key ecoin-llama--cache))
+          (let ((back (- (length rest) (length old))))
+            (when (and (< 0 back) (<= back ecoin-llama--typed-back-max)
+                       (string-prefix-p old rest))
+              (let ((typed (substring rest (length old))))
+                (dolist (c contents)
+                  (when (and (string-prefix-p typed c) (> (length c) back))
+                    (push (cons (substring c back) key) candidates))))))))
+      (if (or (string-empty-p head)
+              (>= (length rest) ecoin-llama--typed-back-max))
+          (setq rest nil)
+        (let* ((nl (cl-position ?\n head :from-end t :end (1- (length head))))
+               (cut (if nl (1+ nl) 0)))
+          (setq rest (concat (substring head cut) rest)
+                head (substring head 0 cut)))))
     (setq candidates (sort candidates (lambda (a b) (> (length (car a))
                                                        (length (car b))))))
-    (cl-loop for (rest . key) in candidates
-             for items = (ecoin-llama--items (list rest))
+    (cl-loop for (remainder . key) in candidates
+             for items = (ecoin-llama--items (list remainder))
              when items do (ecoin-llama--cache-touch key) and return items)))
 
 (defun ecoin-llama--cache-lookup (ctx)
   "Look up the context CTX at point.  Return (ITEMS) on a hit, else nil.
 Exact key first, then typed-through reuse."
-  (let* ((before (concat (plist-get ctx :prefix) (plist-get ctx :middle)))
+  (let* ((prefix (plist-get ctx :prefix))
+         (middle (plist-get ctx :middle))
          (suffix (plist-get ctx :suffix))
          (id (plist-get ctx :extra-id))
-         (key (ecoin-llama--cache-key before suffix id)))
-    (if-let* ((hit (gethash key ecoin-llama--cache)))
+         (key (ecoin-llama--cache-key prefix suffix id)))
+    (if-let* ((hit (assoc middle (gethash key ecoin-llama--cache))))
         (progn (ecoin-llama--cache-touch key)
                (ecoin-llama--stat-count 'exact)
-               (list (ecoin-llama--items hit)))
+               (list (ecoin-llama--items (cdr hit))))
       (when (> (hash-table-count ecoin-llama--cache) 0)
-        (when-let* ((items (ecoin-llama--cache-typed-through before suffix id)))
+        (when-let* ((items (ecoin-llama--cache-typed-through
+                            prefix middle suffix id)))
           (ecoin-llama--stat-count 'typed)
           (list items))))))
 
-(defun ecoin-llama--call-with-items (callback items)
-  "Call CALLBACK with ITEMS; log instead of signalling."
+(defun ecoin-llama--call-with-items (callback items &optional reason)
+  "Call CALLBACK with ITEMS and any REASON; log instead of signalling."
   (condition-case err
-      (funcall callback items)
-    (error (ecoin--log "deliver: %s" (car err)))))
+      (apply callback items (and reason (list reason)))
+    (error (ecoin--log "deliver: %s" (ecoin--error-text err)))))
 
 (defun ecoin-llama--serve-from-cache (job)
   "Answer JOB from the cache if its buffer is unchanged; non-nil if it did."
   (let ((buffer (ecoin-llama--job-buffer job)))
-    (when (buffer-live-p buffer)
+    (when (ecoin--unchanged-p buffer (ecoin-llama--job-point job)
+                              (ecoin-llama--job-tick job))
       (with-current-buffer buffer
-        (when (and (= (point) (ecoin-llama--job-point job))
-                   (= (buffer-chars-modified-tick) (ecoin-llama--job-tick job)))
-          (when-let* ((hit (ecoin-llama--cache-lookup (ecoin-llama--job-ctx job))))
-            (ecoin-llama--call-with-items (ecoin-llama--job-callback job)
-                                          (car hit))
-            t))))))
+        (when-let* ((hit (ecoin-llama--cache-lookup (ecoin-llama--job-ctx job))))
+          (ecoin-llama--call-with-items (ecoin-llama--job-callback job) (car hit))
+          t)))))
 
 ;;;; Background requests
+
+(defun ecoin-llama--line-suffix-ok-p ()
+  "Non-nil if the text after point allows an automatic request."
+  (string-match-p ecoin-llama-line-suffix-regexp
+                  (buffer-substring-no-properties
+                   (point) (line-end-position))))
 
 (defun ecoin-llama--note-activity ()
   "Record a user trigger."
   (setq ecoin-llama--last-activity (float-time)))
+
+(defun ecoin-llama--active-p ()
+  "Non-nil if the user triggered within `ecoin-llama-activity-window' seconds."
+  (and ecoin-llama--last-activity
+       (< (- (float-time) ecoin-llama--last-activity)
+          ecoin-llama-activity-window)))
 
 (defun ecoin-llama--background-ok-p ()
   "Non-nil if a request nobody asked for may be sent now.
 The server must be ready, and the user must have triggered recently."
   (and (eq ecoin-llama--state 'ready)
        (not (ecoin-llama--in-backoff-p))
-       ecoin-llama--last-activity
-       (< (- (float-time) ecoin-llama--last-activity)
-          ecoin-llama-activity-window)))
+       (ecoin-llama--active-p)))
 
 (defun ecoin-llama--prefetch-fire (buffer ctx)
   "Send the prefetch for CTX if BUFFER still shows the ghost it was made for.
@@ -1392,11 +1571,12 @@ it would only hold the single flight."
                         (ecoin-llama--ctx-with-id
                          (ecoin-llama--context (ecoin--overlay-ghost)) nil)))
         (when-let* ((target (condition-case nil (ecoin-llama--target)
-                              (user-error nil))))
+                              (error nil))))
           (ecoin-llama--start
            (ecoin-llama--make-job :buffer buffer :point (point)
                                   :tick (buffer-chars-modified-tick)
                                   :ctx ctx :target target :prefetch t
+                                  :ghost (ecoin--overlay-ghost)
                                   :ring (ecoin-llama--current-ring))))))))
 
 (defun ecoin-llama--note-shown (item)
@@ -1415,9 +1595,7 @@ accepting all of it."
            (list rest))))
       (when (and ecoin-llama-prefetch
                  (ecoin-llama--background-ok-p)
-                 (string-match-p ecoin-llama-line-suffix-regexp
-                                 (buffer-substring-no-properties
-                                  (point) (line-end-position))))
+                 (ecoin-llama--line-suffix-ok-p))
         (let ((ctx (ecoin-llama--context-for (ecoin-llama--current-ring) ghost)))
           (unless (ecoin-llama--cache-has-p ctx)
             (when ecoin-llama--prefetch-timer
@@ -1442,6 +1620,7 @@ accepting all of it."
 
 (defconst ecoin-llama--queue-max 16 "Chunks waiting to enter a ring.")
 (defconst ecoin-llama--pick-min-lines 3 "Fewest lines of a chunk.")
+(defconst ecoin-llama--chunk-max-chars 4000 "Most chars of a chunk.")
 (defconst ecoin-llama--far-distance 32
   "Lines point must move after the last far pick for the next one.")
 (defconst ecoin-llama--far-scope 1024 "How far above point far picks look.")
@@ -1458,7 +1637,7 @@ accepting all of it."
 
 (cl-defstruct (ecoin-llama--ring (:constructor ecoin-llama--make-ring))
   "Extra context of one project.  CHUNKS and QUEUE are oldest first.
-Each chunk is (:filename REL :text STR :time T).  VERSION counts changes of
+Each chunk is (:filename REL :file ABS :text STR).  VERSION counts changes of
 CHUNKS; MEMO caches the serialized extra; FAR marks the last far pick."
   chunks queue (version 0) memo far)
 
@@ -1489,11 +1668,6 @@ against the other's set, which can exceed 1.  Two empty sets are equal."
         (maphash (lambda (token _) (when (gethash token large) (cl-incf common)))
                  small)
         (/ (* 2.0 common) (+ n0 n1))))))
-
-(defun ecoin-llama--similarity (text0 text1)
-  "Dice similarity of the tokens of TEXT0 and TEXT1."
-  (ecoin-llama--dice (ecoin-llama--token-set text0)
-                     (ecoin-llama--token-set text1)))
 
 (defun ecoin-llama--chunk-tokens (chunk)
   "The token set of CHUNK, computed once."
@@ -1537,6 +1711,7 @@ Nil when the ring is off."
        (> ecoin-llama-ring-chunks 0)
        buffer-file-name
        (bound-and-true-p ecoin-mode)
+       (<= (buffer-size) ecoin-max-chars)
        (not (file-remote-p buffer-file-name))
        (not (ecoin--excluded-p))))
 
@@ -1552,17 +1727,27 @@ Nil when the ring is off."
   "Effective `ecoin-llama-extra-max-chars' after the halvings of this session."
   (ash ecoin-llama-extra-max-chars (- ecoin-llama--halvings)))
 
+(defun ecoin-llama--excluded-chunk-p (chunk)
+  "Non-nil if the file CHUNK came from is excluded now."
+  (when-let* ((file (plist-get chunk :file)))
+    (or (ecoin--excluded-file-p file)
+        (when-let* ((buffer (get-file-buffer file)))
+          (with-current-buffer buffer (ecoin--excluded-p))))))
+
 (defun ecoin-llama--serialize (chunks)
   "Vector of the objects sent for CHUNKS, oldest first, under the char cap.
-The newest chunks win: older ones are dropped until the text fits."
+The newest chunks win: one that does not fit what is left is skipped."
   (let ((budget (ecoin-llama--extra-cap))
         (kept nil))
-    (cl-loop for chunk in (reverse (last chunks (max 0 ecoin-llama-ring-chunks)))
-             do (setq budget (- budget (length (plist-get chunk :text))))
-             while (>= budget 0)
-             do (push (list :filename (plist-get chunk :filename)
-                            :text (plist-get chunk :text))
-                      kept))
+    (cl-loop for chunk in (reverse (last (seq-remove #'ecoin-llama--excluded-chunk-p
+                                                     chunks)
+                                         (max 0 ecoin-llama-ring-chunks)))
+             for size = (length (plist-get chunk :text))
+             when (<= size budget)
+             do (setq budget (- budget size))
+             (push (list :filename (plist-get chunk :filename)
+                         :text (plist-get chunk :text))
+                   kept))
     (vconcat kept)))
 
 (defun ecoin-llama--ring-extra (ring)
@@ -1572,7 +1757,8 @@ rings with the same text share cache entries and an empty ring changes none."
   (if (null ring)
       (cons [] nil)
     (let ((stamp (list (ecoin-llama--ring-version ring)
-                       (ecoin-llama--extra-cap) ecoin-llama-ring-chunks)))
+                       (ecoin-llama--extra-cap) ecoin-llama-ring-chunks
+                       ecoin-exclude-file-regexps ecoin-exclude-functions)))
       (if (equal (car (ecoin-llama--ring-memo ring)) stamp)
           (cdr (ecoin-llama--ring-memo ring))
         (let* ((vector (ecoin-llama--serialize (ecoin-llama--ring-chunks ring)))
@@ -1659,15 +1845,19 @@ dropped."
           t)))))
 
 (defun ecoin-llama--pick (ring name text evict)
-  "Queue TEXT, from the file NAME, in RING as a chunk."
-  (when (and (>= (cl-count ?\n text) ecoin-llama--pick-min-lines)
-             (string-match-p "[[:alnum:]_]" text)
-             (ecoin-llama--enqueue
-              ring (list :filename name :text text :time (float-time)) evict))
-    (ecoin--log "ring: picked %d lines; %d queued, %d in the ring"
-                (cl-count ?\n text)
-                (length (ecoin-llama--ring-queue ring))
-                (length (ecoin-llama--ring-chunks ring)))))
+  "Queue TEXT, from the current buffer's file NAME, in RING as a chunk."
+  (let ((text (ecoin--json-safe
+               (ecoin-llama--cut-bottom text ecoin-llama--chunk-max-chars))))
+    (when (and (>= (cl-count ?\n text) ecoin-llama--pick-min-lines)
+               (string-match-p "[[:alnum:]_]" text)
+               (ecoin-llama--enqueue
+                ring (list :filename (ecoin--json-safe name) :file buffer-file-name
+                           :text text)
+                evict))
+      (ecoin--log "ring: picked %d lines; %d queued, %d in the ring"
+                  (cl-count ?\n text)
+                  (length (ecoin-llama--ring-queue ring))
+                  (length (ecoin-llama--ring-chunks ring))))))
 
 (defun ecoin-llama--point-of (buffer)
   "Point of BUFFER as the user sees it."
@@ -1788,13 +1978,30 @@ Far chunks are skipped, not evicting, when similar to a known one."
   (when (bound-and-true-p ecoin-mode)
     (ecoin--hook #'ecoin-llama--pick-around-point (current-buffer) t)))
 
+(defun ecoin-llama--before-command ()
+  "Hook: remember the `kill-ring' head, to tell what the command changed."
+  (setq ecoin-llama--kill-head (car kill-ring)))
+
+(defun ecoin-llama--appended-p (old new)
+  "Non-nil if the kill NEW was made by appending to the kill OLD."
+  (and (stringp old)
+       (not (string-empty-p old))
+       (or (string-prefix-p old new) (string-suffix-p old new))))
+
 (defun ecoin-llama--on-command ()
   "Hook: remember which buffer a copy or kill came from, if it may be used."
-  (when (and (memq this-command ecoin-llama--kill-commands)
-             (stringp (car kill-ring)))
-    (setq ecoin-llama--kill-source
-          (and (ignore-errors (ecoin-llama--source-p))
-               (cons (current-buffer) (car kill-ring))))))
+  (let ((old ecoin-llama--kill-head)
+        (head (car kill-ring)))
+    (when (and (memq this-command ecoin-llama--kill-commands)
+               (stringp head)
+               (not (eq head old)))
+      (setq ecoin-llama--kill-source
+            ;; An appended kill still holds the old text, wherever it was from.
+            (and (or (not (ecoin-llama--appended-p old head))
+                     (and (eq (car ecoin-llama--kill-source) (current-buffer))
+                          (eq (cdr ecoin-llama--kill-source) old)))
+                 (ignore-errors (ecoin-llama--source-p))
+                 (cons (current-buffer) head))))))
 
 (defun ecoin-llama--poll-kill ()
   "Pick from `kill-ring' when its head changed and the source is known."
@@ -1803,6 +2010,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
       (setq ecoin-llama--seen-kill head)
       (when-let* ((source ecoin-llama--kill-source)
                   ((eq (cdr source) head))
+                  ((<= (length head) ecoin-max-chars))
                   ((buffer-live-p (car source))))
         (setq ecoin-llama--kill-source nil)
         (with-current-buffer (car source)
@@ -1812,6 +2020,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
               (ecoin-llama--pick ring name (ecoin-llama--yank-text head) t))))))))
 
 (add-hook 'after-save-hook #'ecoin-llama--on-save)
+(add-hook 'pre-command-hook #'ecoin-llama--before-command)
 (add-hook 'post-command-hook #'ecoin-llama--on-command)
 (add-hook 'window-buffer-change-functions #'ecoin-llama--on-window-change)
 (add-hook 'window-selection-change-functions #'ecoin-llama--on-window-change)
@@ -1819,6 +2028,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
 (defun ecoin-llama-unload-function ()
   "Remove the hooks of the ring; called by `unload-feature'."
   (remove-hook 'after-save-hook #'ecoin-llama--on-save)
+  (remove-hook 'pre-command-hook #'ecoin-llama--before-command)
   (remove-hook 'post-command-hook #'ecoin-llama--on-command)
   (remove-hook 'window-buffer-change-functions #'ecoin-llama--on-window-change)
   (remove-hook 'window-selection-change-functions #'ecoin-llama--on-window-change)
@@ -1850,8 +2060,7 @@ also evicts from the queue."
 (defun ecoin-llama--ring-alive-p ()
   "Non-nil while the ring timer has work: a recent trigger, an ecoin buffer."
   (and (> ecoin-llama-ring-chunks 0)
-       ecoin-llama--last-activity
-       (< (- (float-time) ecoin-llama--last-activity) ecoin-llama-activity-window)
+       (ecoin-llama--active-p)
        (seq-some (lambda (b) (buffer-local-value 'ecoin-mode b)) (buffer-list))))
 
 (defun ecoin-llama--ring-stop ()
@@ -1871,7 +2080,7 @@ also evicts from the queue."
   "Send the warm-up with RING's extra, unless the server already has it."
   (unless (equal (cdr (ecoin-llama--ring-extra ring)) ecoin-llama--warmed)
     (when-let* ((target (condition-case nil (ecoin-llama--target)
-                          (user-error nil))))
+                          (error nil))))
       (ecoin-llama--start
        (ecoin-llama--make-job :warmup t :ring ring :target target)))))
 
@@ -1886,11 +2095,13 @@ also evicts from the queue."
 
 (defun ecoin-llama--ring-promote ()
   "Move one queued chunk into the ring and warm the server's cache with it.
-Only when a background request is allowed and the server is idle; never
-probes, since the ring has no business waking a sleeping model."
+Only when a background request is allowed, the server is idle and no ghost
+shows (its prefetch would be lost); never probes, to not wake the model."
   (when-let* ((last ecoin-llama--last-ring)
               (ring (car last))
               ((ecoin-llama--ring-queue ring))
+              ((not (and (buffer-live-p (cdr last))
+                         (with-current-buffer (cdr last) (ecoin--visible-p)))))
               ((ecoin-llama--background-ok-p))
               ((not ecoin-llama--inflight))
               ((not ecoin-llama--queued))
@@ -1913,27 +2124,22 @@ probes, since the ring has no business waking a sleeping model."
 
 ;;;; Backend methods
 
-(defun ecoin-llama--line-suffix-ok-p ()
-  "Non-nil if the text after point allows an automatic request."
-  (string-match-p ecoin-llama-line-suffix-regexp
-                  (buffer-substring-no-properties
-                   (point) (line-end-position))))
-
 (defun ecoin-llama--target-or-nil (manual)
   "Return the target; on a config error signal if MANUAL, else report once."
   (condition-case err
       (ecoin-llama--target)
-    (user-error
-     (if manual
-         (signal (car err) (cdr err))
-       (ecoin-llama--config-error (cadr err))
+    ;; A key function may signal anything.
+    (error
+     (let ((text (ecoin--error-text err)))
+       (when manual (user-error "%s" text))
+       (ecoin-llama--config-error text)
        nil))))
 
 (cl-defmethod ecoin-backend-request ((_backend (eql 'llama)) request callback)
   "Ask the server for completions for REQUEST; CALLBACK gets the items.
 An automatic request is answered from the cache when it can be, at once."
   ;; Before the cache lookup, which a model change must invalidate.
-  (condition-case nil (ecoin-llama--sync-model) (user-error nil))
+  (condition-case nil (ecoin-llama--sync-settings) (user-error nil))
   (ecoin-llama--note-activity)
   (let* ((manual (eq (ecoin-request-trigger request) 'manual))
          (ring (ecoin-llama--current-ring t))
@@ -1949,7 +2155,8 @@ An automatic request is answered from the cache when it can be, at once."
         (when ctx
           (if-let* ((hit (and (not manual) (ecoin-llama--cache-lookup ctx))))
               (ecoin-llama--call-with-items callback (car hit))
-            ;; Resolving the target first: a changed key or URL ends a backoff.
+            ;; Resolving the target first: a fixed config, or a new key after a 401,
+            ;; ends the backoff (a new URL or model already did, above).
             (let ((target (ecoin-llama--target-or-nil manual)))
               (when (and target (or manual (not (ecoin-llama--in-backoff-p))))
                 (let ((job (ecoin-llama--make-job
@@ -1980,10 +2187,10 @@ An automatic request is answered from the cache when it can be, at once."
     (append
      (when (> total 0)
        (list (cons "cache"
-                   (format "%d exact, %d typed-through, %d misses = %d%% hit"
+                   (format "%d exact, %d typed-through, %d misses = %d%% hit, since reset"
                            exact typed miss (round (* 100.0 (+ exact typed)) total)))))
      (list (cons "background"
-                 (format "%d prefetches, %d warm-ups"
+                 (format "%d prefetches, %d warm-ups, since reset"
                          (funcall count 'prefetch) (funcall count 'warmup))))
      (cl-loop for key in ecoin-llama--stat-timing-keys
               for values = (sort (delq nil (mapcar (lambda (tm) (plist-get tm key))
@@ -2014,15 +2221,13 @@ flight finishes the request anyway."
   (when (ecoin-llama--job-p job)
     (setf (ecoin-llama--job-callback job) nil)
     (when (eq job ecoin-llama--queued)
-      (setf (ecoin-llama--job-done job) t
-            ecoin-llama--queued nil))))
+      (ecoin-llama--drop-queued))))
 
 (cl-defmethod ecoin-backend-disable-buffer ((_backend (eql 'llama)))
   "Close the request in flight for the current buffer, if any."
-  (let ((queued ecoin-llama--queued))
-    (when (and queued (eq (ecoin-llama--job-buffer queued) (current-buffer)))
-      (setf (ecoin-llama--job-done queued) t)
-      (setq ecoin-llama--queued nil)))
+  (when (and ecoin-llama--queued
+             (eq (ecoin-llama--job-buffer ecoin-llama--queued) (current-buffer)))
+    (ecoin-llama--drop-queued))
   (let ((job ecoin-llama--inflight))
     (when (and job (eq (ecoin-llama--job-buffer job) (current-buffer)))
       (setf (ecoin-llama--job-callback job) nil)
@@ -2040,11 +2245,13 @@ flight finishes the request anyway."
 
 (cl-defmethod ecoin-backend-available-p ((_backend (eql 'llama)))
   "Nil while a failure is fresh; a sleeping server counts, a request wakes it.
-Sends nothing.  A config error is rechecked here, since fixing it needs no
-network."
+Sends nothing.  Changed settings are noticed here, since that needs no network."
+  (condition-case nil (ecoin-llama--sync-settings) (user-error nil))
+  ;; Resolving the target clears these two once the config or key is fixed.
+  (when (or ecoin-llama--config-failed (eq ecoin-llama--state 'unauthorized))
+    (condition-case nil (ecoin-llama--target) (error nil)))
   (cond
-   (ecoin-llama--config-failed
-    (condition-case nil (progn (ecoin-llama--target) t) (user-error nil)))
+   (ecoin-llama--config-failed nil)
    ((memq ecoin-llama--state ecoin-llama--failure-states)
     (not (ecoin-llama--in-backoff-p)))
    (t t)))
@@ -2061,7 +2268,7 @@ network."
 (cl-defmethod ecoin-backend-restart ((_backend (eql 'llama)))
   "Forget the server state and backoff; the next request probes again."
   (ecoin-llama--reset t)
-  (message "ecoin: llama state reset"))
+  (ecoin--message "llama state reset"))
 
 (defun ecoin-llama--ring-status ()
   "Describe the ring of the current buffer's project."

@@ -46,11 +46,30 @@
   :group 'completion
   :prefix "ecoin-")
 
+;; So that Customize finds the backends' options before they are loaded.
+(custom-add-load 'ecoin 'ecoin-llama)
+(custom-add-load 'ecoin 'ecoin-copilot)
+
+(defconst ecoin--backends
+  '((llama :feature ecoin-llama :label "local llama server" :tag "llama.cpp server (/infill)")
+    (copilot :feature ecoin-copilot :label "Copilot" :tag "GitHub Copilot" :marker "cp"))
+  "Built-in backends with their :feature, :label, :tag and mode-line :marker.")
+
+(defun ecoin--backend-get (backend prop)
+  "Property PROP of the built-in BACKEND in `ecoin--backends', or nil."
+  (plist-get (alist-get backend ecoin--backends) prop))
+
+(defun ecoin--backend-choices ()
+  "Customize choices for a backend option."
+  (append (mapcar (lambda (entry)
+                    `(const :tag ,(plist-get (cdr entry) :tag) ,(car entry)))
+                  ecoin--backends)
+          '((symbol :tag "Other backend"))))
+
 (defcustom ecoin-backend 'llama
   "Backend that supplies suggestions.
 A symbol on which the `ecoin-backend-*' generic functions dispatch."
-  :type '(choice (const :tag "llama.cpp server (/infill)" llama)
-                 (const :tag "GitHub Copilot" copilot)))
+  :type `(choice ,@(ecoin--backend-choices)))
 
 (defcustom ecoin-fallback-backend nil
   "Backend that serves requests while `ecoin-backend' is unavailable, or nil.
@@ -59,13 +78,17 @@ GitHub for `copilot', whenever the primary backend reports itself
 unavailable.  There is no per-request prompt.  Buffers excluded by
 `ecoin-exclude-file-regexps' and `ecoin-exclude-functions' are never sent.
 A value equal to `ecoin-backend' is ignored."
-  :type '(choice (const :tag "No fallback" nil)
-                 (const :tag "GitHub Copilot" copilot)
-                 (const :tag "llama.cpp server (/infill)" llama)))
+  :type `(choice (const :tag "No fallback" nil) ,@(ecoin--backend-choices)))
 
 (defcustom ecoin-idle-delay 0.15
-  "Seconds of idle time after an edit before asking for a suggestion."
-  :type 'number)
+  "Seconds of idle time after an edit or cursor move before asking for one.
+If nil, only `ecoin-complete' asks.  See also `ecoin-trigger-on-move'."
+  :type '(choice (const :tag "Only on request" nil) number))
+
+(defcustom ecoin-trigger-on-move t
+  "Non-nil: moving the cursor may ask for a suggestion too.
+Only backends that support it are asked."
+  :type 'boolean)
 
 (defcustom ecoin-max-chars 100000
   "Do not request suggestions in buffers larger than this many characters."
@@ -73,9 +96,9 @@ A value equal to `ecoin-backend' is ignored."
 
 (defcustom ecoin-disable-predicates
   (list #'minibufferp
-        (lambda () buffer-read-only)
         #'use-region-p)
-  "Functions called with no arguments; if any returns non-nil, ecoin stays quiet."
+  "Functions called with no arguments; if any returns non-nil, ecoin stays quiet.
+This applies to automatic requests only, not to `ecoin-complete'."
   :type '(repeat function))
 
 (defcustom ecoin-enable-predicates '(ecoin-insert-state-p)
@@ -116,14 +139,21 @@ If any returns non-nil the buffer is excluded, like a match of
 
 ;;;; Keymap (active only while ghost text is visible)
 
+(defvar-local ecoin--items nil "Vector of `ecoin-item' from the last reply.")
+
+(defun ecoin--if-alternatives (command)
+  "Menu item filter: COMMAND if there are several suggestions, else nil."
+  (and (> (length ecoin--items) 1) command))
+
 (defvar ecoin-completion-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "TAB") #'ecoin-accept)
     (define-key m (kbd "<tab>") #'ecoin-accept)
     (define-key m (kbd "C-TAB") #'ecoin-accept-word)
     (define-key m (kbd "C-<tab>") #'ecoin-accept-word)
-    (define-key m (kbd "M-n") #'ecoin-next)
-    (define-key m (kbd "M-p") #'ecoin-previous)
+    ;; Unbound with a single suggestion, so the major mode's keys work.
+    (define-key m (kbd "M-n") '(menu-item "" ecoin-next :filter ecoin--if-alternatives))
+    (define-key m (kbd "M-p") '(menu-item "" ecoin-previous :filter ecoin--if-alternatives))
     m)
   "Keys that work while a suggestion is displayed.")
 
@@ -139,7 +169,8 @@ If any returns non-nil the buffer is excluded, like a match of
   "A request for suggestions at one point in one buffer."
   id buffer point tick
   trigger                               ; auto | manual | move
-  time)                                 ; `float-time' when it was made
+  time                                  ; `float-time' when it was made
+  window)                               ; selected window showing BUFFER, or nil
 
 (cl-defstruct (ecoin-item (:constructor ecoin-make-item))
   "One suggestion, already normalized for display."
@@ -149,18 +180,13 @@ If any returns non-nil the buffer is excluded, like a match of
   backend)                              ; backend that produced it
 
 (cl-defgeneric ecoin-backend-request (backend _request _callback)
-  "Ask BACKEND for suggestions for REQUEST, an `ecoin-request'.
-Called with REQUEST's buffer current.  Must not block.  CALLBACK takes a
-list of `ecoin-item' (possibly empty) and may be called before this
-returns, e.g. on a cache hit.  Return a handle for `ecoin-backend-cancel'."
-  (error "ecoin: no backend `%s'" backend))
+  "Ask BACKEND, without blocking, about REQUEST; return a handle for cancelling.
+CALLBACK takes `ecoin-item's (maybe none) and an optional REASON, plain text.
+Call it at most once, and always for a `manual' request not cancelled or stale."
+  (error "no backend `%s'" backend))
 
 (cl-defgeneric ecoin-backend-cancel (_backend _handle)
   "Cancel the request identified by HANDLE.  The default does nothing."
-  nil)
-
-(cl-defgeneric ecoin-backend-enable-buffer (_backend)
-  "Called in a buffer when `ecoin-mode' turns on, if BACKEND is loaded."
   nil)
 
 (cl-defgeneric ecoin-backend-disable-buffer (_backend)
@@ -208,24 +234,19 @@ returns, e.g. on a cache hit.  Return a handle for `ecoin-backend-cancel'."
   "Forget the statistics BACKEND keeps for `ecoin-backend-stats'."
   nil)
 
-(defconst ecoin--backend-features '((llama . ecoin-llama)
-                                    (copilot . ecoin-copilot))
-  "Feature that provides each built-in backend, loaded on first use.")
-
 (defun ecoin--ensure-backend (backend)
   "Load the file that implements BACKEND, if it is a built-in one."
-  (when-let* ((feature (alist-get backend ecoin--backend-features)))
+  (when-let* ((feature (ecoin--backend-get backend :feature)))
     (require feature)))
 
-(defconst ecoin--backend-labels '((llama . "local llama server") (copilot . "Copilot"))
-  "Names of the built-in backends in messages.")
-
-(defconst ecoin--backend-markers '((copilot . "cp"))
-  "Short names of backends for the mode-line while they serve as fallback.")
+(defun ecoin--loaded-p (backend)
+  "Non-nil unless BACKEND is a built-in one whose file is not loaded yet."
+  (let ((feature (ecoin--backend-get backend :feature)))
+    (or (not feature) (featurep feature))))
 
 (defun ecoin--backend-label (backend)
   "Name of BACKEND for messages."
-  (or (alist-get backend ecoin--backend-labels) (symbol-name backend)))
+  (or (ecoin--backend-get backend :label) (symbol-name backend)))
 
 ;; Declared here so they work after `(require 'ecoin)' without a package
 ;; manager generating autoloads.
@@ -245,7 +266,6 @@ returns, e.g. on a cache hit.  Return a handle for `ecoin-backend-cancel'."
 (defvar-local ecoin--keymap-overlay nil "Overlay at point carrying `ecoin-completion-map'.")
 (defvar-local ecoin--last-point nil "Point seen by the previous post-command run.")
 (defvar-local ecoin--pending nil "(BACKEND . HANDLE) of the request in flight.")
-(defvar-local ecoin--items nil "Vector of `ecoin-item' from the last reply.")
 (defvar-local ecoin--index 0)
 (defvar-local ecoin--served-by nil
   "Backends that have served this buffer, so each can be told when it closes.")
@@ -253,24 +273,75 @@ returns, e.g. on a cache hit.  Return a handle for `ecoin-backend-cancel'."
   "(BACKEND . ACCEPTED) while a ghost shown in this buffer is unresolved.")
 (defvar ecoin--fallback-state nil
   "(PRIMARY . FALLBACK) while requests are routed to the fallback, else nil.")
+(defvar ecoin--last-error nil "Text of the request error shown last, or nil.")
+
+(defconst ecoin--message-prefix "ecoin: ")
+(defconst ecoin--waiting-text "waiting for a suggestion...")
 
 ;;;; Logging
+
+(defconst ecoin--log-max-chars 200000
+  "Size at which the older half of *ecoin-log* is dropped.")
 
 (defun ecoin--log (fmt &rest args)
   "Append a line to the *ecoin-log* buffer."
   (with-current-buffer (get-buffer-create "*ecoin-log*")
+    (buffer-disable-undo)
     (goto-char (point-max))
-    (insert (format-time-string "[%H:%M:%S] ") (apply #'format fmt args) "\n")))
+    (insert (format-time-string "[%H:%M:%S] ") (apply #'format fmt args) "\n")
+    (when (> (buffer-size) ecoin--log-max-chars)
+      (goto-char (- (point-max) (/ ecoin--log-max-chars 2)))
+      (forward-line 1)
+      (delete-region (point-min) (point))
+      (goto-char (point-max)))))
 
 (defun ecoin--hook (fn &rest args)
   "Call backend hook FN with ARGS; log instead of signalling.
 Telemetry hooks must never break editing."
   (condition-case err
       (apply fn args)
-    ;; The message of an error may quote buffer text, e.g. `args-out-of-range'.
-    (error (ecoin--log "%s: %s" fn (if ecoin-log-content
-                                       (error-message-string err)
-                                     (car err))))))
+    (error (ecoin--log "%s: %s" fn (ecoin--error-text err)))))
+
+;;;; Helpers for backends
+;; Backends may rely on: `ecoin--message', `ecoin--log', `ecoin--error-text',
+;; `ecoin--hook', `ecoin--json-safe', `ecoin--unchanged-p', `ecoin--excluded-p',
+;; `ecoin--excluded-file-p', `ecoin--visible-p', `ecoin--overlay-ghost',
+;; `ecoin--ring-*', `ecoin--percentile'.
+
+(defun ecoin--message (fmt &rest args)
+  "Show FMT formatted with ARGS in the echo area, prefixed with the package name."
+  (apply #'message (concat ecoin--message-prefix fmt) args))
+
+(defun ecoin--error-text (err)
+  "Text of the condition ERR that is safe to show or log."
+  (let ((symbol (car err)))
+    ;; Other messages may quote buffer text, e.g. `args-out-of-range'.
+    (if (or ecoin-log-content
+            (memq symbol '(error user-error))
+            (memq 'file-error (get symbol 'error-conditions)))
+        (error-message-string err)
+      (symbol-name symbol))))
+
+(defconst ecoin--json-unsafe-regexp
+  ;; Everything but the scalar values: surrogates and raw bytes are left out.
+  (format "[^%c-%c%c-%c]" 0 #xd7ff #xe000 #x3fff7f)
+  "Matches a character JSON cannot hold.")
+
+(defun ecoin--json-safe (string)
+  "STRING with each character JSON cannot hold replaced by U+FFFD.
+Return STRING itself when there is none."
+  (let ((multi (if (multibyte-string-p string) string (string-to-multibyte string)))
+        (case-fold-search nil))
+    (if (string-match-p ecoin--json-unsafe-regexp multi)
+        (replace-regexp-in-string ecoin--json-unsafe-regexp "\ufffd" multi t t)
+      string)))
+
+(defun ecoin--unchanged-p (buffer point tick)
+  "Non-nil if BUFFER is live, with point at POINT and modification tick TICK."
+  (and (buffer-live-p buffer)
+       (with-current-buffer buffer
+         (and (= (point) point)
+              (= (buffer-chars-modified-tick) tick)))))
 
 ;;;; Statistics
 ;;
@@ -334,10 +405,13 @@ is `full', `word', `line' or `typed' for the first accept of a ghost).")
   "The P-th percentile (0..1) of the non-empty ascending list SORTED, nearest rank."
   (nth (max 0 (1- (ceiling (* p (length sorted))))) sorted))
 
-(defun ecoin--median (numbers)
-  "Median of the non-nil NUMBERS, or nil if there are none."
-  (when-let* ((sorted (sort (delq nil (copy-sequence numbers)) #'<)))
-    (ecoin--percentile sorted 0.5)))
+(defun ecoin--stats-revert (&rest _)
+  "Rebuild the report in the *ecoin-stats* buffer."
+  (let ((inhibit-read-only t)
+        (text (ecoin--stats-report)))
+    (erase-buffer)
+    (insert text)
+    (goto-char (point-min))))
 
 (defun ecoin--stats-report ()
   "The statistics as text."
@@ -383,26 +457,22 @@ is `full', `word', `line' or `typed' for the first accept of a ghost).")
   "Show statistics about recent suggestions in a read-only buffer.
 Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
   (interactive)
-  (let ((text (ecoin--stats-report)))
-    (with-current-buffer (get-buffer-create "*ecoin-stats*")
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert text))
-      (special-mode)
-      (goto-char (point-min))
-      (display-buffer (current-buffer)))))
+  (with-current-buffer (get-buffer-create "*ecoin-stats*")
+    (special-mode)
+    (setq-local revert-buffer-function #'ecoin--stats-revert)
+    (ecoin--stats-revert)
+    (display-buffer (current-buffer))))
 
 ;;;###autoload
 (defun ecoin-stats-reset ()
   "Forget all recorded statistics, including those of the backends."
   (interactive)
   (ecoin--ring-clear ecoin--stats)
-  (dolist (backend (mapcar #'car ecoin--backend-features))
-    (when (featurep (alist-get backend ecoin--backend-features))
+  (dolist (backend (delete-dups (append (mapcar #'car ecoin--backends)
+                                        (list ecoin-backend ecoin-fallback-backend))))
+    (when (and backend (ecoin--loaded-p backend))
       (ecoin--hook #'ecoin-backend-stats-reset backend)))
-  (message "ecoin: statistics cleared"))
-
-;;;; Requesting completions
+  (ecoin--message "statistics cleared"))
 
 ;;;; Gates
 
@@ -413,6 +483,8 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
 (declare-function evil-insert-state-p "evil-states")
 (declare-function evil-emacs-state-p "evil-states")
 (declare-function evil-mc-has-cursors-p "evil-mc-cursor-state")
+(declare-function evil-declare-change-repeat "evil-common")
+(declare-function yas-active-snippets "yasnippet")
 
 (defun ecoin-insert-state-p ()
   "Non-nil if evil is not active in this buffer, or is in insert or emacs state."
@@ -421,15 +493,27 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
       (evil-insert-state-p)
       (and (fboundp 'evil-emacs-state-p) (evil-emacs-state-p))))
 
+(defun ecoin--excluded-file-p (file)
+  "Non-nil if FILE, or the file it is a backup of, matches an exclusion regexp."
+  (let* ((case-fold-search nil)
+         (name (expand-file-name file))
+         (original (file-name-sans-versions name)))
+    (cl-some (lambda (re)
+               (or (string-match-p re name) (string-match-p re original)))
+             ecoin-exclude-file-regexps)))
+
 (defun ecoin--excluded-p ()
   "Non-nil if this buffer must never be sent anywhere."
   (condition-case nil
-      (or (and buffer-file-name
-               (let ((file (expand-file-name buffer-file-name))
-                     (case-fold-search nil))
-                 (cl-some (lambda (re) (string-match-p re file))
-                          ecoin-exclude-file-regexps)))
-          (run-hook-with-args-until-success 'ecoin-exclude-functions))
+      (let ((base (buffer-base-buffer)))
+        (or (with-current-buffer (or base (current-buffer))
+              (let ((file (and buffer-file-name (expand-file-name buffer-file-name)))
+                    (true (and buffer-file-truename
+                               (expand-file-name buffer-file-truename))))
+                (or (and file (ecoin--excluded-file-p file))
+                    (and true (not (equal true file)) (ecoin--excluded-file-p true))
+                    (run-hook-with-args-until-success 'ecoin-exclude-functions))))
+            (and base (run-hook-with-args-until-success 'ecoin-exclude-functions))))
     ;; Fail closed: this runs from a command hook, which must not break.
     (error t)))
 
@@ -454,6 +538,9 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
       (bound-and-true-p multiple-cursors-mode)
       (and (fboundp 'evil-mc-has-cursors-p) (evil-mc-has-cursors-p))
       executing-kbd-macro
+      ;; A replayed macro or `.' has no ghost to accept.
+      defining-kbd-macro
+      (bound-and-true-p isearch-mode)
       (bound-and-true-p so-long-minor-mode)
       (eq major-mode 'so-long-mode)
       (ecoin--folded-p)))
@@ -468,9 +555,21 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
 (defun ecoin--allowed-p ()
   "Non-nil if an automatic request may be made now."
   (and ecoin-mode
+       (not buffer-read-only)
        (<= (buffer-size) ecoin-max-chars)
        (ecoin--may-show-p)
-       (not (cl-some #'funcall ecoin-disable-predicates))))
+       (not (cl-some (lambda (fn) (and (functionp fn) (funcall fn)))
+                     ecoin-disable-predicates))))
+
+(defun ecoin--refusal ()
+  "Why the current buffer gets no suggestions, as a phrase, or nil."
+  (cond ((not ecoin-mode) "ecoin-mode is off in this buffer")
+        ((ecoin--excluded-p) "this buffer is excluded")
+        (buffer-read-only "this buffer is read-only")
+        ((> (buffer-size) ecoin-max-chars)
+         "this buffer is larger than `ecoin-max-chars'")))
+
+;;;; Requesting completions
 
 (defun ecoin--cancel-pending ()
   "Cancel the request in flight, if any."
@@ -498,19 +597,22 @@ Announces each switch once.  Sends nothing."
           (unless (ecoin--fallback-in-use)
             (setq ecoin--fallback-state (cons primary fallback))
             (let ((reason (ecoin-backend-unavailable-reason primary)))
-              (message "ecoin: %s unavailable%s; using %s"
-                       (ecoin--backend-label primary)
-                       (if reason (format " (%s)" reason) "")
-                       (ecoin--backend-label fallback)))
+              (ecoin--message "%s unavailable%s; using %s"
+                              (ecoin--backend-label primary)
+                              (if reason (format " (%s)" reason) "")
+                              (ecoin--backend-label fallback)))
             (force-mode-line-update t))
           fallback)
       primary)))
 
 (defun ecoin--note-primary-served (primary)
   "PRIMARY just answered: if we were on the fallback, say we are back."
-  (when (and ecoin--fallback-state (eq (car ecoin--fallback-state) primary))
+  (when (and ecoin--fallback-state
+             (eq (car ecoin--fallback-state) primary)
+             ;; A cache hit also answers while the server is still down.
+             (not (ecoin-backend-unavailable-reason primary)))
     (setq ecoin--fallback-state nil)
-    (message "ecoin: %s is back" (ecoin--backend-label primary))
+    (ecoin--message "%s is back" (ecoin--backend-label primary))
     (force-mode-line-update t)))
 
 (defun ecoin--trigger-on-move-p ()
@@ -523,14 +625,22 @@ Announces each switch once.  Sends nothing."
   "Ask for the next suggestion at once after a whole one was accepted.
 Only for backends that follow the cursor; for llama it is usually a cache
 hit on the prefetched continuation."
-  (when (and (ecoin--trigger-on-move-p) (ecoin--allowed-p))
+  (when (and ecoin-idle-delay (ecoin--trigger-on-move-p) (ecoin--allowed-p))
     (ecoin--request 'auto)))
+
+(defun ecoin--show-error (text trigger)
+  "Show the request error TEXT; unless TRIGGER is `manual', not twice in a row."
+  (when (or (eq trigger 'manual) (not (equal text ecoin--last-error)))
+    (setq ecoin--last-error text)
+    (ecoin--message "%s" text)))
 
 (defun ecoin--request (trigger)
   "Ask the backend for suggestions at point.
-TRIGGER is `auto' or `manual'."
+TRIGGER is `auto', `manual' or `move'."
   (condition-case err
       (unless (ecoin--excluded-p)
+        ;; First, so that `ecoin--pending' is never stale if routing fails.
+        (ecoin--cancel-pending)
         (let* ((primary ecoin-backend)
                (backend (ecoin--route primary))
                (req (ecoin--make-request :id (cl-incf ecoin--request-counter)
@@ -538,42 +648,56 @@ TRIGGER is `auto' or `manual'."
                                          :point (point)
                                          :tick (buffer-chars-modified-tick)
                                          :trigger trigger
-                                         :time (float-time))))
-          (ecoin--ensure-backend backend)
-          (ecoin--cancel-pending)
+                                         :time (float-time)
+                                         :window (and (eq (window-buffer) (current-buffer))
+                                                      (selected-window)))))
           (cl-pushnew backend ecoin--served-by)
           ;; The callback may run before the backend returns its handle, in
           ;; which case there is nothing left to cancel.
           (let* ((done nil)
                  (handle (ecoin-backend-request
-                          backend req (lambda (items)
+                          backend req (lambda (items &optional reason)
                                         (setq done t)
+                                        (unless reason (setq ecoin--last-error nil))
                                         (when (eq backend primary)
                                           (ecoin--note-primary-served primary))
-                                        (ecoin--deliver backend req items)))))
+                                        (ecoin--deliver backend req items reason)))))
             (setq ecoin--pending (and handle (not done) (cons backend handle))))))
-    (error (message "ecoin: %s" (error-message-string err)))))
+    (error (ecoin--show-error (ecoin--error-text err) trigger))))
 
-(defun ecoin--deliver (backend req items)
-  "Show ITEMS from BACKEND for REQ, unless the world moved on meanwhile."
-  (let ((buf (ecoin-request-buffer req)))
+(defun ecoin--deliver (backend req items &optional reason)
+  "Show ITEMS from BACKEND for REQ, unless the world moved on meanwhile.
+REASON says why there are none; only a `manual' request reports the outcome."
+  (let ((buf (ecoin-request-buffer req))
+        (window (ecoin-request-window req)))
     (when (and (= (ecoin-request-id req) ecoin--request-counter)
-               (buffer-live-p buf))
+               (or (not window)
+                   (and (eq window (selected-window))
+                        (eq (window-buffer window) buf)))
+               (ecoin--unchanged-p buf (ecoin-request-point req) (ecoin-request-tick req)))
       (with-current-buffer buf
-        (when (and ecoin-mode
-                   (ecoin--may-show-p)
-                   (= (point) (ecoin-request-point req))
-                   (= (ecoin-request-tick req) (buffer-chars-modified-tick)))
+        (when ecoin-mode
           (setq ecoin--pending nil)
           (let ((shown (seq-filter (lambda (item)
                                      (unless (ecoin-item-backend item)
                                        (setf (ecoin-item-backend item) backend))
                                      (> (length (ecoin-item-text item)) 0))
-                                   (mapcar #'ecoin--dedent-item items))))
-            (ecoin--handle-items shown)
-            (when (and shown (ecoin-request-time req))
-              (ecoin--stat 'latency (ecoin-item-backend (car shown))
-                           (- (float-time) (ecoin-request-time req))))))))))
+                                   items))
+                (may-show (ecoin--may-show-p)))
+            (when may-show
+              (ecoin--handle-items shown)
+              (when (and shown (ecoin-request-time req))
+                (ecoin--stat 'latency (ecoin-item-backend (car shown))
+                             (- (float-time) (ecoin-request-time req)))))
+            (when (eq (ecoin-request-trigger req) 'manual)
+              (ecoin--report-manual shown may-show reason))))))))
+
+(defun ecoin--report-manual (items may-show reason)
+  "Tell the user how a manual request ended, given its ITEMS, MAY-SHOW and REASON."
+  (cond ((null items) (ecoin--message "%s" (or reason "no suggestion")))
+        ((not may-show) (ecoin--message "a suggestion cannot be shown here now"))
+        ((equal (current-message) (concat ecoin--message-prefix ecoin--waiting-text))
+         (message nil))))
 
 (defun ecoin--handle-items (items)
   (if (null items)
@@ -588,11 +712,38 @@ TRIGGER is `auto' or `manual'."
     (ecoin--display item)
     ;; Cycling with M-n keeps one session: it ends with an accept or a dismiss.
     (unless ecoin--stat-session
-      (setq ecoin--stat-session (cons (ecoin-item-backend item) nil)))
-    (ecoin--stat 'shown (ecoin-item-backend item))
+      (setq ecoin--stat-session (cons (ecoin-item-backend item) nil))
+      (ecoin--stat 'shown (ecoin-item-backend item)))
     (ecoin--hook #'ecoin-backend-shown (ecoin-item-backend item) item)))
 
 ;;;; Overlay
+
+(defun ecoin--rows-left ()
+  "Screen rows from point's row to the window's bottom, or nil if unknown."
+  (and (eq (window-buffer) (current-buffer))
+       (when-let* ((position (posn-at-point))
+                   (row (cdr (posn-actual-col-row position))))
+         (max 1 (- (window-body-height) row)))))
+
+(defun ecoin--ghost-string (ghost)
+  "The string that displays GHOST at point, cut to the lines the window shows."
+  (let* ((lines (split-string ghost "\n"))
+         (rows (and (cdr lines) (ecoin--rows-left)))
+         (text (if (and rows (> (length lines) rows))
+                   (format "%s (+%d lines)"
+                           (string-join (seq-take lines rows) "\n")
+                           (- (length lines) rows))
+                 ghost))
+         ;; `cursor' does not work on a newline, so a leading one gets a
+         ;; visible space in front of it to carry the property.
+         (str (propertize (if (string-prefix-p "\n" text) (concat " " text) text)
+                          'face 'ecoin-face)))
+    ;; The ghost covers the highlighted line's end, so it takes the highlight.
+    (when (or (bound-and-true-p hl-line-mode) (bound-and-true-p global-hl-line-mode))
+      (let ((newline (string-search "\n" str)))
+        (add-face-text-property 0 (if newline (1+ newline) (length str))
+                                'hl-line t str)))
+    str))
 
 (defun ecoin--display (item)
   "Show the text of ITEM as ghost text at point."
@@ -601,11 +752,7 @@ TRIGGER is `auto' or `manual'."
          (end (min (max (or (ecoin-item-end item) p) p) (point-max)))
          ;; Replacing up to the line end reads like the end of the line.
          (eol (or (eolp) (and (> end p) (= end (line-end-position)))))
-         (ghost (ecoin-item-text item))
-         ;; `cursor' does not work on a newline, so a leading one gets a
-         ;; visible space in front of it to carry the property.
-         (str (propertize (if (string-prefix-p "\n" ghost) (concat " " ghost) ghost)
-                          'face 'ecoin-face))
+         (str (ecoin--ghost-string (ecoin-item-text item)))
          (ov (make-overlay p p nil t t))
          (kov (make-overlay p (min (1+ p) (point-max)) nil nil t)))
     ;; Non-integer `cursor' is ignored when point is visible, i.e. mid-line.
@@ -615,6 +762,7 @@ TRIGGER is `auto' or `manual'."
     (overlay-put ov 'ecoin-start p)
     (overlay-put ov 'ecoin-end (copy-marker end))
     (overlay-put ov 'ecoin-item item)
+    (overlay-put ov 'ecoin-size (buffer-size))
     ;; Accepting replaces [p, end], so the ghost must not show that text.
     ;; Redisplay drops an after-string right before invisible text, so the
     ;; ghost then rides on the invisible overlay as its before-string.
@@ -629,7 +777,11 @@ TRIGGER is `auto' or `manual'."
     ;; A `keymap' property at point outranks evil's and corfu's maps whatever
     ;; their load order.
     (overlay-put kov 'keymap ecoin-completion-map)
-    (overlay-put kov 'priority ecoin--keymap-priority)
+    ;; Inside a snippet field, TAB must still reach yasnippet.
+    (overlay-put kov 'priority
+                 (if (and (fboundp 'yas-active-snippets) (yas-active-snippets))
+                     (1- (or (bound-and-true-p yas-overlay-priority) 100))
+                   ecoin--keymap-priority))
     (setq ecoin--overlay ov
           ecoin--keymap-overlay kov
           ecoin--overlay-active t)))
@@ -666,19 +818,47 @@ TRIGGER is `auto' or `manual'."
           (ecoin-item-end rest) end)
     rest))
 
+(defun ecoin--consume (item consumed grown)
+  "Cut CONSUMED off the alternatives it starts, and return what is left of ITEM.
+GROWN is how many chars the buffer grew before the items' ends."
+  (let* ((n (length consumed))
+         (cut (lambda (alternative)
+                (let ((end (ecoin-item-end alternative)))
+                  (ecoin--remainder alternative n (and end (+ end grown))))))
+         (rest (funcall cut item))
+         (kept (cl-loop for other across (or ecoin--items [])
+                        if (eq other item) collect rest
+                        else if (and (> (length (ecoin-item-text other)) n)
+                                     (string-prefix-p consumed (ecoin-item-text other)))
+                        collect (funcall cut other))))
+    (unless (memq rest kept)
+      (setq kept (list rest)))
+    (setq ecoin--items (vconcat kept)
+          ecoin--index (cl-position rest kept))
+    rest))
+
+(defun ecoin--typing-p ()
+  "Non-nil if the running command may be typing the ghost's next char."
+  (and (ecoin--visible-p)
+       (or (eq this-command 'self-insert-command)
+           ;; `org-self-insert-command', `c-electric-paren' and the like.
+           (and (characterp last-command-event)
+                (eq last-command-event (aref (ecoin--overlay-ghost) 0))))))
+
 (defun ecoin--typed-into-ghost ()
-  "Follow a self-insert that typed the ghost's next char.  Return t if it did.
+  "Follow a command that typed the ghost's next char.  Return t if it did.
 Typing the last char accepts the item."
-  (when (and (ecoin--visible-p)
-             (eq this-command 'self-insert-command)
+  (when (and (ecoin--typing-p)
              (= (point) (1+ (overlay-get ecoin--overlay 'ecoin-start))))
     (let* ((ov ecoin--overlay)
            (item (overlay-get ov 'ecoin-item))
            (ghost (ecoin-item-text item))
-           (end (marker-position (overlay-get ov 'ecoin-end))))
-      (when (eq (char-before) (aref ghost 0))
+           (end (marker-position (overlay-get ov 'ecoin-end)))
+           (grown (- (buffer-size) (overlay-get ov 'ecoin-size))))
+      ;; More than one char, e.g. an auto-paired closer, is not the ghost's.
+      (when (and (<= grown 1) (eq (char-before) (aref ghost 0)))
         (if (> (length ghost) 1)
-            (ecoin--display (ecoin--remainder item 1 end))
+            (ecoin--display (ecoin--consume item (substring ghost 0 1) grown))
           (ecoin--delete-overlay)
           (ecoin--stat-accepted 'typed)
           (ecoin--stat-end-session nil)
@@ -689,32 +869,12 @@ Typing the last char accepts the item."
 
 ;;;; Accepting
 
-(defun ecoin--dedent-item (item)
-  "Return ITEM, or a copy without the indentation already before point.
-Done on delivery so that the ghost shows exactly what accepting inserts."
-  (let ((text (ecoin-item-text item)))
-    (if (equal text (ecoin--dedent text))
-        item
-      (let ((copy (copy-ecoin-item item)))
-        (setf (ecoin-item-text copy) (ecoin--dedent text))
-        copy))))
-
-(defun ecoin--dedent (text)
-  "Drop from TEXT the indentation already before point, if point is in indentation.
-Models often repeat the indentation of the current line at the start of
-their suggestion."
-  (let ((existing (save-excursion
-                    (let ((here (point)))
-                      (skip-chars-backward " \t")
-                      (and (bolp) (- here (point)))))))
-    (if (and existing (string-match "\\`[ \t]+" text))
-        (substring text (min (match-end 0) existing))
-      text)))
-
 (defun ecoin--accept (transform &optional kind)
   "Insert TRANSFORM applied to the ghost text (nil means all of it).
 KIND is `full', `word' or `line', for the statistics."
-  (unless (ecoin--visible-p) (user-error "No suggestion to accept"))
+  (barf-if-buffer-read-only)
+  (unless (and (ecoin--visible-p) (= (point) (overlay-start ecoin--overlay)))
+    (user-error "No suggestion to accept"))
   (let* ((ov ecoin--overlay)
          (item (overlay-get ov 'ecoin-item))
          (ghost (ecoin-item-text item))
@@ -728,7 +888,7 @@ KIND is `full', `word' or `line', for the statistics."
         (progn
           (insert text)
           (ecoin--hook #'ecoin-backend-accepted (ecoin-item-backend item) item text t)
-          (ecoin--display (ecoin--remainder item (length text) (+ end (length text)))))
+          (ecoin--display (ecoin--consume item text (length text))))
       (delete-region (point) (max (point) end))
       (insert text)
       (ecoin--hook #'ecoin-backend-accepted (ecoin-item-backend item) item text nil)
@@ -758,30 +918,40 @@ KIND is `full', `word' or `line', for the statistics."
    'line))
 
 (defun ecoin-dismiss ()
-  "Hide the suggestion."
+  "Hide the suggestion and drop the request in flight."
   (interactive)
-  (ecoin--clear-overlay))
+  (ecoin--hide)
+  (cl-incf ecoin--request-counter))
+
+(defun ecoin--cycle (step)
+  "Show the alternative STEP places away, and say which one it is."
+  (when (ecoin--visible-p)
+    (let ((count (length ecoin--items)))
+      (if (< count 2)
+          (ecoin--message "no other suggestion")
+        (setq ecoin--index (mod (+ ecoin--index step) count))
+        (ecoin--show-item)
+        (ecoin--message "suggestion %d/%d" (1+ ecoin--index) count)))))
 
 (defun ecoin-next ()
   "Show the next alternative suggestion."
   (interactive)
-  (when (ecoin--visible-p)
-    (setq ecoin--index (mod (1+ ecoin--index) (length ecoin--items)))
-    (ecoin--show-item)))
+  (ecoin--cycle 1))
 
 (defun ecoin-previous ()
   "Show the previous alternative suggestion."
   (interactive)
-  (when (ecoin--visible-p)
-    (setq ecoin--index (mod (1- ecoin--index) (length ecoin--items)))
-    (ecoin--show-item)))
+  (ecoin--cycle -1))
 
+;;;###autoload
 (defun ecoin-complete ()
   "Request a suggestion at point right now."
   (interactive)
-  (if (ecoin--excluded-p)
-      (message "ecoin: this buffer is excluded")
-    (ecoin--request 'manual)))
+  (if-let* ((refusal (ecoin--refusal)))
+      (ecoin--message "%s" refusal)
+    (ecoin--request 'manual)
+    (when ecoin--pending
+      (ecoin--message ecoin--waiting-text))))
 
 (defconst ecoin--own-commands
   '(ecoin-accept ecoin-accept-word ecoin-accept-line ecoin-next ecoin-previous ecoin-complete))
@@ -790,11 +960,19 @@ KIND is `full', `word' or `line', for the statistics."
   '(universal-argument digit-argument negative-argument universal-argument-more)
   "Commands that build a prefix argument and must not dismiss the ghost.")
 
+(defconst ecoin--cancel-commands '(keyboard-quit keyboard-escape-quit ecoin-dismiss)
+  "Commands that also drop a request in flight.")
+
 (defun ecoin--keeps-ghost-p ()
   "Non-nil if the running command is ecoin's own or builds a prefix argument."
   (or (memq this-command ecoin--own-commands)
       (memq this-command ecoin--prefix-commands)
       (memq this-original-command ecoin--prefix-commands)))
+
+;; So that evil's `.' repeats the accepted text rather than the key.
+(with-eval-after-load 'evil
+  (dolist (command '(ecoin-accept ecoin-accept-word ecoin-accept-line))
+    (evil-declare-change-repeat command)))
 
 ;;;; Triggering
 
@@ -809,15 +987,19 @@ KIND is `full', `word' or `line', for the statistics."
 (defun ecoin--pre-command ()
   "Hide the ghost before commands that read point's screen position.
 Motion computed with the ghost on screen lands in the wrong column."
-  (unless (or (ecoin--keeps-ghost-p) (eq this-command 'self-insert-command))
-    (ecoin--clear-overlay)))
+  (cond ((or (memq this-command ecoin--cancel-commands)
+             (memq this-original-command ecoin--cancel-commands))
+         (ecoin-dismiss))
+        ((not (or (ecoin--keeps-ghost-p) (ecoin--typing-p)))
+         (ecoin--clear-overlay))))
 
 (defun ecoin--post-command ()
   (ecoin--cancel-timer)
   (let* ((changed (not (eq ecoin--last-tick (buffer-chars-modified-tick))))
          (moved (not (eql ecoin--last-point (point))))
          (trigger (cond (changed 'auto)
-                        ((and moved (ecoin--trigger-on-move-p)) 'move))))
+                        ((and moved ecoin-trigger-on-move (ecoin--trigger-on-move-p))
+                         'move))))
     (setq ecoin--last-tick (buffer-chars-modified-tick)
           ecoin--last-point (point))
     (cond
@@ -840,32 +1022,49 @@ Motion computed with the ghost on screen lands in the wrong column."
   (ecoin--cancel-pending)
   (ecoin--clear-overlay))
 
+(defun ecoin--on-completion-in-region ()
+  "Hide the ghost when a completion popup opens."
+  (when completion-in-region-mode
+    (ecoin--clear-overlay)))
+
+(defun ecoin--on-company-start (_manual)
+  "Hide the ghost when company opens its popup."
+  (ecoin--clear-overlay))
+
 ;;;; Commands that dispatch to the backend
 
 (defun ecoin--fallback-status ()
   "Describe the fallback backend without starting it, or return nil if none."
   (let ((fallback ecoin-fallback-backend))
     (when (and fallback (not (eq fallback ecoin-backend)))
-      (let ((feature (alist-get fallback ecoin--backend-features)))
-        (format "fallback %s: %s" fallback
-                (cond ((eq (ecoin--fallback-in-use) fallback) "in use")
-                      ((and feature (not (featurep feature))) "not started")
-                      (t "standing by")))))))
+      (format "fallback %s: %s" fallback
+              (cond ((eq (ecoin--fallback-in-use) fallback) "in use")
+                    ((not (ecoin--loaded-p fallback)) "not started")
+                    (t "standing by"))))))
 
+;;;###autoload
 (defun ecoin-status ()
-  "Show the selected backend's status and whether the fallback is in use."
+  "Show the backend's status, the fallback's, and why this buffer is quiet."
   (interactive)
   (ecoin--ensure-backend ecoin-backend)
-  (message "ecoin: %s" (string-join
+  (ecoin--message "%s" (string-join
                         (delq nil (list (ecoin-backend-status ecoin-backend)
-                                        (ecoin--fallback-status)))
+                                        (ecoin--fallback-status)
+                                        (ecoin--refusal)))
                         "; ")))
 
+;;;###autoload
 (defun ecoin-restart ()
-  "Restart the selected backend's server; it starts again on the next request."
+  "Restart the selected backend's server, and a loaded fallback's.
+They start again on the next request."
   (interactive)
   (ecoin--ensure-backend ecoin-backend)
-  (ecoin-backend-restart ecoin-backend))
+  (ecoin-backend-restart ecoin-backend)
+  (let ((fallback ecoin-fallback-backend))
+    (when (and fallback (not (eq fallback ecoin-backend)) (ecoin--loaded-p fallback))
+      (ecoin-backend-restart fallback)))
+  (setq ecoin--fallback-state nil)
+  (force-mode-line-update t))
 
 ;;;; Minor mode
 
@@ -873,7 +1072,7 @@ Motion computed with the ghost on screen lands in the wrong column."
   "Mode-line text of `ecoin-mode': the name plus the backend's marker."
   (concat " ecoin"
           (if-let* ((fallback (ecoin--fallback-in-use)))
-              (format "[%s]" (or (alist-get fallback ecoin--backend-markers)
+              (format "[%s]" (or (ecoin--backend-get fallback :marker)
                                  fallback))
             (or (ignore-errors (ecoin-backend-mode-line ecoin-backend)) ""))))
 
@@ -895,17 +1094,18 @@ Motion computed with the ghost on screen lands in the wrong column."
         (add-hook 'pre-command-hook #'ecoin--pre-command nil t)
         (add-hook 'post-command-hook #'ecoin--post-command nil t)
         (add-hook 'window-selection-change-functions #'ecoin--on-window-change nil t)
+        (add-hook 'completion-in-region-mode-hook #'ecoin--on-completion-in-region nil t)
+        (add-hook 'company-completion-started-hook #'ecoin--on-company-start nil t)
         (when (boundp 'evil-insert-state-exit-hook)
           (add-hook 'evil-insert-state-exit-hook #'ecoin--hide nil t))
         (add-hook 'kill-buffer-hook #'ecoin--disable-buffer nil t)
-        (cl-pushnew ecoin-backend ecoin--served-by)
-        (ecoin--hook #'ecoin-backend-enable-buffer ecoin-backend))
-    (ecoin--cancel-timer)
-    (ecoin--cancel-pending)
-    (ecoin--clear-overlay)
+        (cl-pushnew ecoin-backend ecoin--served-by))
+    (ecoin--hide)
     (remove-hook 'pre-command-hook #'ecoin--pre-command t)
     (remove-hook 'post-command-hook #'ecoin--post-command t)
     (remove-hook 'window-selection-change-functions #'ecoin--on-window-change t)
+    (remove-hook 'completion-in-region-mode-hook #'ecoin--on-completion-in-region t)
+    (remove-hook 'company-completion-started-hook #'ecoin--on-company-start t)
     (when (boundp 'evil-insert-state-exit-hook)
       (remove-hook 'evil-insert-state-exit-hook #'ecoin--hide t))
     (remove-hook 'kill-buffer-hook #'ecoin--disable-buffer t)
@@ -913,8 +1113,7 @@ Motion computed with the ghost on screen lands in the wrong column."
 
 (defun ecoin--turn-on ()
   (when (and (derived-mode-p 'prog-mode 'text-mode 'conf-mode)
-             (not (minibufferp))
-             (not buffer-read-only))
+             (not (minibufferp)))
     (ecoin-mode 1)))
 
 ;;;###autoload

@@ -19,6 +19,8 @@
 (defvar ecoin-test--shown nil "Items the stub was told were shown.")
 (defvar ecoin-test--accepted nil "(ITEM TEXT PARTIAL) for each accept the stub was told about.")
 (defvar ecoin-test--cancelled nil "Handles the stub was asked to cancel.")
+(defvar ecoin-test--reason nil "Reason the reason stub gives with its empty answer.")
+(defvar ecoin-test--stats-resets 0 "How often the stub's statistics were reset.")
 
 (cl-defmethod ecoin-backend-request ((_backend (eql 'ecoin-test-stub)) _request callback)
   (if ecoin-test--defer
@@ -37,6 +39,16 @@
 
 (cl-defmethod ecoin-backend-status ((_backend (eql 'ecoin-test-stub)))
   "stub is fine")
+
+(cl-defmethod ecoin-backend-stats-reset ((_backend (eql 'ecoin-test-stub)))
+  (cl-incf ecoin-test--stats-resets))
+
+(cl-defmethod ecoin-backend-request ((_backend (eql 'ecoin-test-reason)) _request callback)
+  (funcall callback nil ecoin-test--reason)
+  nil)
+
+(cl-defmethod ecoin-backend-request ((_backend (eql 'ecoin-test-failing)) _request _callback)
+  (error "boom"))
 
 (defun ecoin-test--item (text &optional end)
   "A stub item inserting TEXT, replacing up to END."
@@ -57,6 +69,23 @@
 (defun ecoin-test--ghost ()
   "The ghost text on display, or nil."
   (and (ecoin--visible-p) (ecoin--overlay-ghost)))
+
+(defmacro ecoin-test--with-messages (var &rest body)
+  "Run BODY with `message' collecting its texts, newest first, into VAR."
+  (declare (indent 1))
+  `(let ((,var nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) ,var)))))
+       ,@body)))
+
+;; The post-command hook must not take the ghost's own invisible overlay for a
+;; fold, so these run commands through the real hooks.
+(defun ecoin-test--command (command)
+  "Call COMMAND between the command hooks, as the command loop does."
+  (let ((this-command command) (this-original-command command))
+    (run-hooks 'pre-command-hook)
+    (call-interactively command)
+    (run-hooks 'post-command-hook)))
 
 ;;;; Showing
 
@@ -340,15 +369,6 @@
     (ecoin-accept)
     (should (equal "feat(doom): x" (buffer-string)))))
 
-;; The post-command hook must not take the ghost's own invisible overlay for a
-;; fold, so these run commands through the real hooks.
-(defun ecoin-test--command (command)
-  "Call COMMAND between the command hooks, as the command loop does."
-  (let ((this-command command))
-    (run-hooks 'pre-command-hook)
-    (call-interactively command)
-    (run-hooks 'post-command-hook)))
-
 (ert-deftest ecoin-test-accept-word-repeats-while-text-is-hidden ()
   (ecoin-test--with-buffer "feat()"
     (goto-char 6)
@@ -411,11 +431,12 @@
 ;;;; Dispatch and lazy loading
 
 (ert-deftest ecoin-test-status-dispatches-to-the-backend ()
-  (let ((ecoin-backend 'ecoin-test-stub) msg)
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args) (setq msg (apply #'format fmt args)))))
-      (ecoin-status))
-    (should (equal "ecoin: stub is fine" msg))))
+  (ecoin-test--with-buffer "foo"
+    (let (msg)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq msg (apply #'format fmt args)))))
+        (ecoin-status))
+      (should (equal "ecoin: stub is fine" msg)))))
 
 (ert-deftest ecoin-test-defaults-are-harmless ()
   (should (null (ecoin-backend-capabilities 'ecoin-test-stub)))
@@ -450,6 +471,8 @@
 (defvar company-candidates)
 (defvar multiple-cursors-mode)
 (defvar so-long-minor-mode)
+(defvar isearch-mode)
+(defvar yas-overlay-priority)
 
 (defun ecoin-test--show (content ghost &optional pos)
   "In the current buffer insert CONTENT, go to POS (default end), show GHOST."
@@ -518,7 +541,7 @@
     (should (= 77 (overlay-get ecoin--overlay 'priority)))
     (should (= 101 (overlay-get ecoin--keymap-overlay 'priority)))
     (should (eq 'ecoin-accept (lookup-key ecoin-completion-map (kbd "TAB"))))
-    (should-not (memq 'ecoin--emulation-alist emulation-mode-map-alists))))
+    (should-not (rassq ecoin-completion-map minor-mode-map-alist))))
 
 (ert-deftest ecoin-test-keymap-overlay-is-zero-length-at-the-end-of-the-buffer ()
   (ecoin-test--with-buffer ""
@@ -749,16 +772,9 @@
     (let ((ecoin-disable-predicates (list (lambda () t))))
       (should-not (ecoin--allowed-p)))))
 
-(ert-deftest ecoin-test-accept-drops-indentation-already-before-point ()
-  (ecoin-test--with-buffer ""
-    (ecoin-test--show "def f():\n    " "    return 1")
-    (ecoin-accept)
-    (should (equal "def f():\n    return 1" (buffer-string)))
-    (should (equal "return 1" (cadar ecoin-test--accepted)))))
-
 (ert-deftest ecoin-test-accept-keeps-extra-indentation ()
   (ecoin-test--with-buffer ""
-    (ecoin-test--show "if x:\n    " "        y")
+    (ecoin-test--show "if x:\n    " "    y")
     (ecoin-accept)
     (should (equal "if x:\n        y" (buffer-string)))))
 
@@ -768,35 +784,13 @@
     (ecoin-accept)
     (should (equal "foo  bar" (buffer-string)))))
 
-(ert-deftest ecoin-test-accept-word-dedents-and-keeps-the-remainder ()
-  (ecoin-test--with-buffer ""
-    (ecoin-test--show "    " "    return 1")
-    (ecoin-accept-word)
-    (should (equal "    return" (buffer-string)))
-    (should (equal " 1" (ecoin-test--ghost)))))
-
-;; Dedent happens on delivery, so the ghost is what accepting inserts.
-(ert-deftest ecoin-test-delivered-text-is-dedented-only-in-indentation ()
-  (ecoin-test--with-buffer ""
-    (ecoin-test--show "def f():\n    " "    return x")
-    (should (equal "return x" (ecoin-test--ghost))))
-  (ecoin-test--with-buffer ""
-    (ecoin-test--show "foo" "  bar")
-    (should (equal "  bar" (ecoin-test--ghost)))))
-
 (ert-deftest ecoin-test-displayed-ghost-equals-the-accepted-insertion ()
   (ecoin-test--with-buffer ""
-    (ecoin-test--show "def f():\n    " "    return x")
+    (ecoin-test--show "def f():\n    " "return x")
     (let ((shown (substring-no-properties (ecoin-test--ghost-string))))
       (ecoin-accept)
       (should (equal shown (cadar ecoin-test--accepted)))
       (should (equal "def f():\n    return x" (buffer-string))))))
-
-(ert-deftest ecoin-test-item-that-is-only-duplicated-indentation-is-dropped ()
-  (ecoin-test--with-buffer ""
-    (ecoin-test--show "if x:\n    " "    ")
-    (should-not (ecoin-test--ghost))
-    (should-not ecoin-test--shown)))
 
 (ert-deftest ecoin-test-log-keeps-buffer-text-out-unless-asked ()
   (cl-letf (((symbol-function 'ecoin-backend-accepted)
@@ -829,8 +823,10 @@
 (cl-defmethod ecoin-backend-available-p ((_b (eql 'ecoin-test-primary)))
   ecoin-test--primary-up)
 
+(defvar ecoin-test--stuck nil "Non-nil: the primary reports itself unavailable even when it answers.")
+
 (cl-defmethod ecoin-backend-unavailable-reason ((_b (eql 'ecoin-test-primary)))
-  "down")
+  (and (or ecoin-test--stuck (not ecoin-test--primary-up)) "down"))
 
 (cl-defmethod ecoin-backend-shown ((backend (eql 'ecoin-test-fallback)) _item)
   (push (cons 'shown backend) ecoin-test--closed))
@@ -934,13 +930,13 @@
       (should (memq 'ecoin-test-fallback closed)))))
 
 (ert-deftest ecoin-test-status-reports-fallback-without-starting-it ()
-  (let ((ecoin-backend 'ecoin-test-stub) (ecoin-fallback-backend 'copilot)
-        (ecoin--fallback-state nil) msg)
-    (cl-letf (((symbol-function 'message)
-               (lambda (fmt &rest args) (setq msg (apply #'format fmt args)))))
-      (ecoin-status))
-    (should (equal "ecoin: stub is fine; fallback copilot: not started" msg))
-    (should-not (featurep 'ecoin-copilot))))
+  (ecoin-test--with-buffer "foo"
+    (let ((ecoin-fallback-backend 'copilot) (ecoin--fallback-state nil) msg)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq msg (apply #'format fmt args)))))
+        (ecoin-status))
+      (should (equal "ecoin: stub is fine; fallback copilot: not started" msg))
+      (should-not (featurep 'ecoin-copilot)))))
 
 ;;;; Statistics
 
@@ -1017,7 +1013,7 @@
     (setq ecoin-test--items (list (ecoin-test--item "a") (ecoin-test--item "b")))
     (ecoin--request 'manual)
     (ecoin-next)
-    (should (= 2 (length (ecoin-test--events 'shown))))
+    (should (= 1 (length (ecoin-test--events 'shown))))
     (should-not (ecoin-test--events 'dismissed))
     (ecoin-dismiss)
     (should (= 1 (length (ecoin-test--events 'dismissed))))))
@@ -1039,7 +1035,14 @@
   (ecoin-test--with-stats "x "
     (setq ecoin-test--items nil)
     (ecoin--request 'manual)
-    (should-not (ecoin-test--events))))
+    (should-not (ecoin-test--events 'latency))
+    (setq ecoin-test--defer t
+          ecoin-test--items (list (ecoin-test--item "foo")))
+    (ecoin--request 'manual)
+    (insert "y")
+    (funcall (car ecoin-test--callbacks) ecoin-test--items)
+    (should-not (ecoin-test--events 'latency))
+    (should-not (ecoin-test--ghost))))
 
 (ert-deftest ecoin-test-stats-ring-keeps-the-newest-500 ()
   (ecoin-stats-reset)
@@ -1117,6 +1120,501 @@
     (should-not (ecoin--stat 'shown 'b))
     (let ((ecoin--stat-session (cons 'b nil)))
       (should-not (ecoin--stat-accepted 'full)))))
+
+;;;; Requests: feedback and outcomes
+
+(ert-deftest ecoin-test-complete-says-why-when-mode-is-off ()
+  (ecoin-test--with-buffer "foo"
+    (ecoin-mode -1)
+    (setq ecoin-test--defer t)
+    (ecoin-test--with-messages msgs
+      (ecoin-complete)
+      (should (equal '("ecoin: ecoin-mode is off in this buffer") msgs)))
+    (should-not ecoin-test--callbacks)))
+
+(ert-deftest ecoin-test-complete-says-why-when-read-only ()
+  (ecoin-test--with-buffer "foo"
+    (setq buffer-read-only t ecoin-test--defer t)
+    (ecoin-test--with-messages msgs
+      (ecoin-complete)
+      (should (equal '("ecoin: this buffer is read-only") msgs)))
+    (should-not ecoin-test--callbacks)))
+
+(ert-deftest ecoin-test-complete-says-why-when-larger-than-max-chars ()
+  (ecoin-test--with-buffer "foo"
+    (let ((ecoin-max-chars 2))
+      (ecoin-test--with-messages msgs
+        (ecoin-complete)
+        (should (equal 1 (length msgs)))
+        (should (string-match-p "ecoin-max-chars" (car msgs)))))))
+
+(ert-deftest ecoin-test-complete-reports-an-empty-answer ()
+  (ecoin-test--with-buffer "foo"
+    (ecoin-test--with-messages msgs
+      (ecoin-complete)
+      (should (equal '("ecoin: no suggestion") msgs)))))
+
+(ert-deftest ecoin-test-complete-reports-the-backends-reason ()
+  (ecoin-test--with-buffer "foo"
+    (let ((ecoin-backend 'ecoin-test-reason) (ecoin-test--reason "server is down"))
+      (ecoin-test--with-messages msgs
+        (ecoin-complete)
+        (should (equal '("ecoin: server is down") msgs))))))
+
+(ert-deftest ecoin-test-complete-says-it-waits-for-a-deferred-answer ()
+  (ecoin-test--with-buffer "foo"
+    (setq ecoin-test--defer t)
+    (ecoin-test--with-messages msgs
+      (ecoin-complete)
+      (should (equal '("ecoin: waiting for a suggestion...") msgs)))))
+
+(ert-deftest ecoin-test-automatic-request-with-nothing-to-say-shows-no-message ()
+  (ecoin-test--with-buffer "foo"
+    (ecoin-test--with-messages msgs
+      (ecoin--request 'auto)
+      (let ((ecoin-backend 'ecoin-test-reason) (ecoin-test--reason "server is down"))
+        (ecoin--request 'auto))
+      (should-not msgs))))
+
+(ert-deftest ecoin-test-backend-error-is-shown-once-for-automatic-requests ()
+  (ecoin-test--with-buffer "foo"
+    (let ((ecoin-backend 'ecoin-test-failing) (ecoin--last-error nil))
+      (ecoin-test--with-messages msgs
+        (ecoin--request 'auto)
+        (ecoin--request 'auto)
+        (should (equal '("ecoin: boom") msgs))
+        (ecoin--request 'manual)
+        (should (equal '("ecoin: boom" "ecoin: boom") msgs))))))
+
+(ert-deftest ecoin-test-back-is-not-announced-while-the-reason-remains ()
+  (let ((ecoin-test--stuck nil))
+    (ecoin-test--with-fallback "foo"
+      (setq ecoin-test--primary-up nil)
+      (ecoin--request 'manual)
+      (setq ecoin-test--primary-up t ecoin-test--stuck t)
+      (ecoin--request 'manual)
+      (should (equal "from-primary" (ecoin-test--ghost)))
+      (should (= 1 (length ecoin-test--messages)))
+      (setq ecoin-test--stuck nil)
+      (ecoin--request 'manual)
+      (should (equal "ecoin: ecoin-test-primary is back" (car ecoin-test--messages)))
+      (should (= 2 (length ecoin-test--messages))))))
+
+(ert-deftest ecoin-test-disable-predicate-that-is-not-a-function-is-ignored ()
+  (ecoin-test--with-buffer "foo"
+    (dolist (entry (list 'no-such-function '(no-such-function)))
+      (let ((ecoin-disable-predicates (list entry)))
+        (should (ecoin--allowed-p))))))
+
+(ert-deftest ecoin-test-stats-reset-reaches-a-custom-backend ()
+  (let ((ecoin-backend 'ecoin-test-stub) (ecoin-test--stats-resets 0))
+    (ecoin-test--with-messages msgs
+      (ecoin-stats-reset)
+      (should (equal '("ecoin: statistics cleared") msgs)))
+    (should (= 1 ecoin-test--stats-resets))))
+
+;;;; Exclusion and text the core reads
+
+(ert-deftest ecoin-test-indirect-buffer-of-an-excluded-file-is-excluded ()
+  (with-temp-buffer
+    (setq buffer-file-name "/p/.env")
+    (let ((indirect (clone-indirect-buffer "ecoin-test-indirect" nil)))
+      (unwind-protect
+          (with-current-buffer indirect
+            (setq buffer-file-name nil)
+            (should (ecoin--excluded-p)))
+        (kill-buffer indirect)))))
+
+(ert-deftest ecoin-test-symlink-to-an-excluded-file-is-excluded ()
+  (with-temp-buffer
+    (setq buffer-file-name "/p/link.txt" buffer-file-truename "/p/.env")
+    (should (ecoin--excluded-p))))
+
+(ert-deftest ecoin-test-backups-of-excluded-files-are-excluded ()
+  (dolist (file '("/p/secrets.yml~" "/p/server.pem.~2~"))
+    (with-temp-buffer
+      (setq buffer-file-name file)
+      (should (ecoin--excluded-p))))
+  (with-temp-buffer
+    (setq buffer-file-name "/p/main.py~")
+    (should-not (ecoin--excluded-p))))
+
+(ert-deftest ecoin-test-base-only-exclude-function-excludes-the-indirect-buffer ()
+  (with-temp-buffer
+    (let ((ecoin-exclude-functions (list (lambda () (null (buffer-base-buffer)))))
+          (indirect (clone-indirect-buffer "ecoin-test-indirect" nil)))
+      (unwind-protect
+          (with-current-buffer indirect (should (ecoin--excluded-p)))
+        (kill-buffer indirect)))))
+
+(ert-deftest ecoin-test-json-safe-keeps-the-length-and-json-accepts-it ()
+  (skip-unless (and (fboundp 'json-serialize) (fboundp 'json-available-p) (json-available-p)))
+  (dolist (raw (list (string #x3fff80) (string #xd800) (unibyte-string 104 233)))
+    (let ((safe (ecoin--json-safe raw)))
+      (should (= (length raw) (length safe)))
+      (should (json-serialize (list :a safe))))))
+
+(ert-deftest ecoin-test-json-safe-returns-text-with-emoji-and-cjk-as-is ()
+  (let ((text "h\u00e9llo \u65e5\u672c \U0001F600"))
+    (should (eq text (ecoin--json-safe text)))))
+
+(ert-deftest ecoin-test-error-text-hides-buffer-text-unless-asked ()
+  (should (equal "args-out-of-range" (ecoin--error-text '(args-out-of-range "secret" 1))))
+  (let ((ecoin-log-content t))
+    (should (string-match-p "secret" (ecoin--error-text '(args-out-of-range "secret" 1)))))
+  (should (equal "boom" (ecoin--error-text '(user-error "boom")))))
+
+;;;; Typing, motion and timers
+
+(ert-deftest ecoin-test-timer-requests-a-ghost-after-typing ()
+  (ecoin-test--with-buffer ""
+    (setq ecoin-test--items (list (ecoin-test--item "bar")))
+    (let ((last-command-event ?x))
+      (ecoin-test--command #'self-insert-command))
+    (should ecoin--timer)
+    (apply (timer--function ecoin--timer) (timer--args ecoin--timer))
+    (should (equal "bar" (ecoin-test--ghost)))))
+
+(ert-deftest ecoin-test-timer-requests-nothing-for-an-excluded-or-other-buffer ()
+  (ecoin-test--with-buffer ""
+    (setq ecoin-test--items (list (ecoin-test--item "bar")))
+    (let ((last-command-event ?x))
+      (ecoin-test--command #'self-insert-command))
+    (let ((origin (current-buffer))
+          (fn (timer--function ecoin--timer))
+          (args (timer--args ecoin--timer)))
+      (setq buffer-file-name "/p/.env")
+      (apply fn args)
+      (should-not (ecoin-test--ghost))
+      (setq buffer-file-name nil)
+      (with-temp-buffer (apply fn args))
+      (with-current-buffer origin (should-not (ecoin-test--ghost))))))
+
+(ert-deftest ecoin-test-motion-command-hides-the-ghost ()
+  (ecoin-test--with-buffer ""
+    (ecoin-test--show "foo" "bar" 1)
+    (ecoin-test--command #'forward-char)
+    (should-not (ecoin-test--ghost))))
+
+(ert-deftest ecoin-test-window-selection-change-hides-the-ghost ()
+  (ecoin-test--with-buffer ""
+    (ecoin-test--show "foo" "bar")
+    (run-hook-with-args 'window-selection-change-functions (selected-window))
+    (should-not (ecoin-test--ghost))))
+
+(ert-deftest ecoin-test-turning-the-mode-off-cancels-the-timer-and-the-request ()
+  (ecoin-test--with-buffer ""
+    (insert "x")
+    (ecoin--post-command)
+    (let ((timer ecoin--timer))
+      (should (memq timer timer-idle-list))
+      (setq ecoin-test--defer t)
+      (ecoin--request 'auto)
+      (ecoin-mode -1)
+      (should-not ecoin--timer)
+      (should-not (memq timer timer-idle-list))
+      (funcall (car ecoin-test--callbacks) (list (ecoin-test--item "x")))
+      (should-not (ecoin-test--ghost)))))
+
+(ert-deftest ecoin-test-moving-with-trigger-on-move-off-sets-no-timer ()
+  (cl-letf (((symbol-function 'ecoin-backend-capabilities)
+             (lambda (_backend) '(:trigger-on-move t))))
+    (ecoin-test--with-buffer "foo bar"
+      (let ((ecoin-trigger-on-move nil))
+        (goto-char 2)
+        (ecoin--post-command)
+        (should-not ecoin--timer))
+      (let ((ecoin-trigger-on-move t))
+        (goto-char 3)
+        (ecoin--post-command)
+        (should ecoin--timer)
+        (ecoin--cancel-timer)))))
+
+(ert-deftest ecoin-test-full-accept-still-asks-without-move-triggers ()
+  (cl-letf (((symbol-function 'ecoin-backend-capabilities)
+             (lambda (_backend) '(:trigger-on-move t))))
+    (let ((ecoin-trigger-on-move nil))
+      (ecoin-test--with-buffer "foo"
+        (setq ecoin-test--items (list (ecoin-test--item "bar")))
+        (ecoin--request 'manual)
+        (let ((before ecoin--request-counter))
+          (ecoin-accept)
+          (should (= (1+ before) ecoin--request-counter)))))))
+
+(ert-deftest ecoin-test-macros-and-isearch-are-quiet ()
+  (ecoin-test--with-buffer "foo"
+    (should (ecoin--allowed-p))
+    (let ((defining-kbd-macro t)) (should-not (ecoin--allowed-p)))
+    (let ((isearch-mode t)) (should-not (ecoin--allowed-p)))))
+
+(ert-deftest ecoin-test-completion-popups-and-company-clear-the-ghost ()
+  (ecoin-test--with-buffer ""
+    (ecoin-test--show "foo" "bar")
+    (let ((completion-in-region-mode t))
+      (run-hooks 'completion-in-region-mode-hook))
+    (should-not (ecoin-test--ghost))
+    (ecoin-test--show "" "bar")
+    (run-hook-with-args 'company-completion-started-hook nil)
+    (should-not (ecoin-test--ghost))))
+
+(ert-deftest ecoin-test-snippet-field-lowers-the-keymap-priority ()
+  (ecoin-test--with-buffer ""
+    (cl-letf (((symbol-function 'yas-active-snippets) (lambda () t)))
+      (let ((yas-overlay-priority 100))
+        (ecoin-test--show "foo" "bar")
+        (should (= 99 (overlay-get ecoin--keymap-overlay 'priority)))))
+    (ecoin-dismiss)
+    (ecoin-test--show "" "bar")
+    (should (= 101 (overlay-get ecoin--keymap-overlay 'priority)))))
+
+(defun ecoin-test--insert-event ()
+  "Insert the event that ran it, as `org-self-insert-command' does."
+  (interactive)
+  (insert last-command-event))
+
+(ert-deftest ecoin-test-command-that-types-the-ghost-char-shrinks-it ()
+  (ecoin-test--with-buffer "foo"
+    (setq ecoin-test--items (list (ecoin-test--item "bar")))
+    (ecoin--request 'manual)
+    (let ((last-command-event ?b))
+      (ecoin-test--command #'ecoin-test--insert-event))
+    (should (equal "ar" (ecoin-test--ghost)))))
+
+(ert-deftest ecoin-test-command-that-types-another-char-clears-the-ghost ()
+  (ecoin-test--with-buffer "foo"
+    (setq ecoin-test--items (list (ecoin-test--item "bar")))
+    (ecoin--request 'manual)
+    (let ((last-command-event ?z))
+      (ecoin-test--command #'ecoin-test--insert-event))
+    (should-not (ecoin-test--ghost))))
+
+(ert-deftest ecoin-test-auto-paired-closer-is-not-typing-into-the-ghost ()
+  (ecoin-test--with-buffer "foo"
+    (electric-pair-local-mode 1)
+    (unwind-protect
+        (progn
+          (setq ecoin-test--items (list (ecoin-test--item "(bar)")))
+          (ecoin--request 'manual)
+          (let ((last-command-event ?\())
+            (ecoin-test--command #'self-insert-command))
+          (should (equal "foo()" (buffer-string)))
+          (should-not (ecoin-test--ghost))
+          (should ecoin--timer)
+          (ecoin--cancel-timer))
+      (electric-pair-local-mode -1))))
+
+(ert-deftest ecoin-test-typed-opener-shrinks-the-ghost-without-auto-pairing ()
+  (ecoin-test--with-buffer "foo"
+    (setq ecoin-test--items (list (ecoin-test--item "(bar)")))
+    (ecoin--request 'manual)
+    (let ((last-command-event ?\())
+      (ecoin-test--command #'self-insert-command))
+    (should (equal "bar)" (ecoin-test--ghost)))))
+
+;;;; Alternatives after a partial accept or typing
+
+(ert-deftest ecoin-test-partial-accept-drops-alternatives-that-disagree ()
+  (ecoin-test--with-buffer "x = "
+    (setq ecoin-test--items (list (ecoin-test--item "foo(a)") (ecoin-test--item "bar(b)")))
+    (ecoin--request 'manual)
+    (ecoin-accept-word)
+    (should (equal "x = foo" (buffer-string)))
+    (ecoin-test--command #'ecoin-next)
+    (ecoin-accept)
+    (should (equal "x = foo(a)" (buffer-string)))))
+
+(ert-deftest ecoin-test-partial-accept-keeps-alternatives-that-agree ()
+  (ecoin-test--with-buffer "x = "
+    (setq ecoin-test--items (list (ecoin-test--item "foo(a)") (ecoin-test--item "foo(b)")))
+    (ecoin--request 'manual)
+    (ecoin-accept-word)
+    (ecoin-test--command #'ecoin-next)
+    (should (equal "(b)" (ecoin-test--ghost)))
+    (ecoin-accept)
+    (should (equal "x = foo(b)" (buffer-string)))))
+
+(ert-deftest ecoin-test-partial-accept-with-one-item-has-no-alternative ()
+  (ecoin-test--with-buffer "x = "
+    (setq ecoin-test--items (list (ecoin-test--item "foo(a)")))
+    (ecoin--request 'manual)
+    (ecoin-accept-word)
+    (ecoin-test--command #'ecoin-next)
+    (ecoin-accept)
+    (should (equal "x = foo(a)" (buffer-string)))))
+
+(ert-deftest ecoin-test-typed-char-keeps-only-alternatives-that-agree ()
+  (ecoin-test--with-buffer ""
+    (setq ecoin-test--items (list (ecoin-test--item "ab") (ecoin-test--item "ac")))
+    (ecoin--request 'manual)
+    (let ((this-command 'self-insert-command) (last-command-event ?a))
+      (insert "a")
+      (should (ecoin--typed-into-ghost)))
+    (ecoin-test--command #'ecoin-next)
+    (should (equal "c" (ecoin-test--ghost)))
+    (ecoin-accept)
+    (should (equal "ac" (buffer-string)))))
+
+(ert-deftest ecoin-test-alternatives-with-an-end-follow-a-partial-accept ()
+  (ecoin-test--with-buffer "f()"
+    (goto-char 3)
+    (setq ecoin-test--items (list (ecoin-test--item "x):" (point-max))
+                                  (ecoin-test--item "x);" (point-max))))
+    (ecoin--request 'manual)
+    (ecoin-accept-word)
+    (ecoin-test--command #'ecoin-next)
+    (ecoin-accept)
+    (should (equal "f(x);" (buffer-string)))))
+
+(ert-deftest ecoin-test-cycling-reports-the-position-or-no-alternative ()
+  (ecoin-test--with-buffer "foo bar"
+    (goto-char 1)
+    (setq ecoin-test--items (list (ecoin-test--item "one") (ecoin-test--item "two")))
+    (ecoin--request 'manual)
+    (ecoin-test--with-messages msgs
+      (ecoin-next)
+      (should (string-match-p "2/2" (car msgs))))
+    (setq ecoin-test--items (list (ecoin-test--item "one")))
+    (ecoin--request 'manual)
+    (ecoin-test--with-messages msgs
+      (ecoin-next)
+      (should (equal '("ecoin: no other suggestion") msgs)))))
+
+(ert-deftest ecoin-test-meta-n-is-next-only-with-alternatives ()
+  (ecoin-test--with-buffer "foo bar"
+    (goto-char 1)
+    (setq ecoin-test--items (list (ecoin-test--item "one")))
+    (ecoin--request 'manual)
+    (should-not (eq 'ecoin-next (key-binding (kbd "M-n"))))
+    (setq ecoin-test--items (list (ecoin-test--item "one") (ecoin-test--item "two")))
+    (ecoin--request 'manual)
+    (should (eq 'ecoin-next (key-binding (kbd "M-n"))))))
+
+;;;; Accepting and dropping the ghost
+
+(ert-deftest ecoin-test-accept-away-from-the-ghost-is-a-user-error ()
+  (ecoin-test--with-buffer ""
+    (ecoin-test--show "foo" "bar")
+    (goto-char 1)
+    (should-error (ecoin-accept) :type 'user-error)
+    (should (equal "foo" (buffer-string)))
+    (should (equal "bar" (ecoin-test--ghost)))))
+
+(ert-deftest ecoin-test-accept-in-a-read-only-buffer-signals-and-counts-nothing ()
+  (ecoin-test--with-stats ""
+    (ecoin-test--show "foo" "bar")
+    (setq buffer-read-only t)
+    (should-error (ecoin-accept) :type 'buffer-read-only)
+    (should-not (ecoin-test--events 'accepted))
+    (should (equal "foo" (buffer-string)))))
+
+(ert-deftest ecoin-test-turn-on-enables-the-mode-in-a-read-only-buffer ()
+  (with-temp-buffer
+    (prog-mode)
+    (insert "foo")
+    (setq buffer-read-only t)
+    (ecoin--turn-on)
+    (should ecoin-mode)
+    (should-not (ecoin--allowed-p))
+    (read-only-mode -1)
+    (should (ecoin--allowed-p))
+    (ecoin-mode -1)))
+
+(ert-deftest ecoin-test-late-reply-is-dropped-once-the-window-shows-another-buffer ()
+  (save-window-excursion
+    (ecoin-test--with-buffer "foo"
+      (switch-to-buffer (current-buffer))
+      (setq ecoin-test--defer t)
+      (ecoin--request 'auto)
+      (let ((other (get-buffer-create " *ecoin-other*")))
+        (set-window-buffer (selected-window) other)
+        (funcall (car ecoin-test--callbacks) (list (ecoin-test--item "bar")))
+        (should-not (ecoin-test--ghost))
+        (should-not ecoin-test--shown)
+        (kill-buffer other)))))
+
+(ert-deftest ecoin-test-quit-drops-a-request-that-waits ()
+  (ecoin-test--with-messages msgs
+    (ecoin-test--with-buffer "foo"
+      (setq ecoin-test--defer t
+            ecoin-test--items (list (ecoin-test--item "bar")))
+      (ecoin-complete)
+      (let ((this-command 'keyboard-quit) (this-original-command 'keyboard-quit))
+        (run-hooks 'pre-command-hook))
+      (funcall (car ecoin-test--callbacks) ecoin-test--items)
+      (should-not (ecoin-test--ghost))
+      ;; Other pre-command hooks, e.g. tooltip-hide, also message.
+      (should (equal '("ecoin: waiting for a suggestion...")
+                     (seq-filter (lambda (m) (string-prefix-p "ecoin: " m)) msgs))))))
+
+;;;; Long ghosts, stats buffer and restart
+
+(ert-deftest ecoin-test-long-ghost-shows-the-lines-that-fit ()
+  (ecoin-test--with-buffer "x"
+    (cl-letf (((symbol-function 'ecoin--rows-left) (lambda () 2)))
+      (ecoin-test--show "" "a\nb\nc\nd\ne\nf"))
+    (should (equal "a\nb (+4 lines)" (substring-no-properties (ecoin-test--ghost-string))))
+    (should (equal "a\nb\nc\nd\ne\nf" (ecoin-test--ghost)))
+    (ecoin-accept)
+    (should (equal "xa\nb\nc\nd\ne\nf" (buffer-string)))))
+
+(ert-deftest ecoin-test-long-ghost-shows-all-lines-when-the-row-is-unknown ()
+  (ecoin-test--with-buffer "x"
+    (cl-letf (((symbol-function 'ecoin--rows-left) (lambda () nil)))
+      (ecoin-test--show "" "a\nb\nc\nd\ne\nf"))
+    (should (equal "a\nb\nc\nd\ne\nf" (substring-no-properties (ecoin-test--ghost-string))))))
+
+(ert-deftest ecoin-test-stats-buffer-refreshes-on-revert ()
+  (ecoin-test--with-stats ""
+    (ecoin-test--show "x " "bar")
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-buffer) #'ignore))
+          (ecoin-stats)
+          (ecoin--stat 'shown 'ecoin-test-stub)
+          (with-current-buffer "*ecoin-stats*"
+            (revert-buffer t t)
+            (should (string-match-p "shown +2$" (buffer-string)))))
+      (kill-buffer "*ecoin-stats*"))))
+
+(defvar ecoin-test--restarts nil "Backends sent a restart, newest first.")
+
+(cl-defmethod ecoin-backend-restart ((backend (eql 'ecoin-test-primary)))
+  (push backend ecoin-test--restarts))
+
+(cl-defmethod ecoin-backend-restart ((backend (eql 'ecoin-test-fallback)))
+  (push backend ecoin-test--restarts))
+
+(ert-deftest ecoin-test-restart-reaches-the-primary-and-a-loaded-fallback ()
+  (ecoin-test--with-fallback "foo"
+    (let ((ecoin-test--restarts nil)
+          (ecoin--fallback-state (cons 'ecoin-test-primary 'ecoin-test-fallback)))
+      (ecoin-restart)
+      (should (equal '(ecoin-test-fallback ecoin-test-primary) ecoin-test--restarts))
+      (should-not ecoin--fallback-state))))
+
+(ert-deftest ecoin-test-restart-skips-a-fallback-equal-to-the-primary ()
+  (ecoin-test--with-fallback "foo"
+    (let ((ecoin-test--restarts nil) (ecoin-fallback-backend 'ecoin-test-primary))
+      (ecoin-restart)
+      (should (equal '(ecoin-test-primary) ecoin-test--restarts)))))
+
+(defvar hl-line-mode)
+
+(ert-deftest ecoin-test-highlighted-line-continues-over-the-ghost ()
+  (ecoin-test--with-buffer "x"
+    (let ((hl-line-mode t))
+      (ecoin-test--show "" "a\nb"))
+    (let ((ghost (ecoin-test--ghost-string)))
+      (should (equal '(ecoin-face hl-line) (get-text-property 1 'face ghost)))
+      (should (eq 'ecoin-face (get-text-property 2 'face ghost))))))
+
+(ert-deftest ecoin-test-log-drops-its-older-half-when-full ()
+  (when (get-buffer "*ecoin-log*") (kill-buffer "*ecoin-log*"))
+  (let ((ecoin--log-max-chars 400))
+    (dotimes (i 100) (ecoin--log "line %d" i)))
+  (with-current-buffer "*ecoin-log*"
+    (should (<= (buffer-size) 400))
+    (should (string-match-p "\\`\\[[0-9:]+\\] line [0-9]+\n" (buffer-string)))
+    (should (string-suffix-p "line 99\n" (buffer-string)))))
 
 (provide 'ecoin-test)
 ;;; ecoin-test.el ends here
