@@ -239,6 +239,11 @@ Call it at most once, and always for a `manual' request not cancelled or stale."
   (when-let* ((feature (ecoin--backend-get backend :feature)))
     (require feature)))
 
+(defun ecoin--loaded-p (backend)
+  "Non-nil unless BACKEND is a built-in one whose file is not loaded yet."
+  (let ((feature (ecoin--backend-get backend :feature)))
+    (or (not feature) (featurep feature))))
+
 (defun ecoin--backend-label (backend)
   "Name of BACKEND for messages."
   (or (ecoin--backend-get backend :label) (symbol-name backend)))
@@ -289,7 +294,10 @@ Telemetry hooks must never break editing."
     (error (ecoin--log "%s: %s" fn (ecoin--error-text err)))))
 
 ;;;; Helpers for backends
-;; Backends may rely on: `ecoin--message', `ecoin--log', `ecoin--error-text', `ecoin--hook', `ecoin--json-safe', `ecoin--unchanged-p', `ecoin--excluded-p', `ecoin--excluded-file-p', `ecoin--visible-p', `ecoin--overlay-ghost', `ecoin--ring-*', `ecoin--percentile'.
+;; Backends may rely on: `ecoin--message', `ecoin--log', `ecoin--error-text',
+;; `ecoin--hook', `ecoin--json-safe', `ecoin--unchanged-p', `ecoin--excluded-p',
+;; `ecoin--excluded-file-p', `ecoin--visible-p', `ecoin--overlay-ghost',
+;; `ecoin--ring-*', `ecoin--percentile'.
 
 (defun ecoin--message (fmt &rest args)
   "Show FMT formatted with ARGS in the echo area, prefixed with the package name."
@@ -388,6 +396,14 @@ is `full', `word', `line' or `typed' for the first accept of a ghost).")
   "The P-th percentile (0..1) of the non-empty ascending list SORTED, nearest rank."
   (nth (max 0 (1- (ceiling (* p (length sorted))))) sorted))
 
+(defun ecoin--stats-revert (&rest _)
+  "Rebuild the report in the *ecoin-stats* buffer."
+  (let ((inhibit-read-only t)
+        (text (ecoin--stats-report)))
+    (erase-buffer)
+    (insert text)
+    (goto-char (point-min))))
+
 (defun ecoin--stats-report ()
   "The statistics as text."
   (let ((by-backend nil))
@@ -432,14 +448,11 @@ is `full', `word', `line' or `typed' for the first accept of a ghost).")
   "Show statistics about recent suggestions in a read-only buffer.
 Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
   (interactive)
-  (let ((text (ecoin--stats-report)))
-    (with-current-buffer (get-buffer-create "*ecoin-stats*")
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert text))
-      (special-mode)
-      (goto-char (point-min))
-      (display-buffer (current-buffer)))))
+  (with-current-buffer (get-buffer-create "*ecoin-stats*")
+    (special-mode)
+    (setq-local revert-buffer-function #'ecoin--stats-revert)
+    (ecoin--stats-revert)
+    (display-buffer (current-buffer))))
 
 ;;;###autoload
 (defun ecoin-stats-reset ()
@@ -448,9 +461,8 @@ Kept in memory only, for the last 500 events; see `ecoin-stats-reset'."
   (ecoin--ring-clear ecoin--stats)
   (dolist (backend (delete-dups (append (mapcar #'car ecoin--backends)
                                         (list ecoin-backend ecoin-fallback-backend))))
-    (let ((feature (ecoin--backend-get backend :feature)))
-      (when (and backend (or (not feature) (featurep feature)))
-        (ecoin--hook #'ecoin-backend-stats-reset backend))))
+    (when (and backend (ecoin--loaded-p backend))
+      (ecoin--hook #'ecoin-backend-stats-reset backend)))
   (ecoin--message "statistics cleared"))
 
 ;;;; Gates
@@ -1016,11 +1028,10 @@ Motion computed with the ghost on screen lands in the wrong column."
   "Describe the fallback backend without starting it, or return nil if none."
   (let ((fallback ecoin-fallback-backend))
     (when (and fallback (not (eq fallback ecoin-backend)))
-      (let ((feature (ecoin--backend-get fallback :feature)))
-        (format "fallback %s: %s" fallback
-                (cond ((eq (ecoin--fallback-in-use) fallback) "in use")
-                      ((and feature (not (featurep feature))) "not started")
-                      (t "standing by")))))))
+      (format "fallback %s: %s" fallback
+              (cond ((eq (ecoin--fallback-in-use) fallback) "in use")
+                    ((not (ecoin--loaded-p fallback)) "not started")
+                    (t "standing by"))))))
 
 ;;;###autoload
 (defun ecoin-status ()
@@ -1035,10 +1046,16 @@ Motion computed with the ghost on screen lands in the wrong column."
 
 ;;;###autoload
 (defun ecoin-restart ()
-  "Restart the selected backend's server; it starts again on the next request."
+  "Restart the selected backend's server, and a loaded fallback's.
+They start again on the next request."
   (interactive)
   (ecoin--ensure-backend ecoin-backend)
-  (ecoin-backend-restart ecoin-backend))
+  (ecoin-backend-restart ecoin-backend)
+  (let ((fallback ecoin-fallback-backend))
+    (when (and fallback (not (eq fallback ecoin-backend)) (ecoin--loaded-p fallback))
+      (ecoin-backend-restart fallback)))
+  (setq ecoin--fallback-state nil)
+  (force-mode-line-update t))
 
 ;;;; Minor mode
 
