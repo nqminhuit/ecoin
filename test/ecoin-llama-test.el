@@ -2927,5 +2927,210 @@ The server answers every request; nothing but a prefetch can follow SETUP."
       (should (string-match-p "model /m/q\\.gguf;"
                               (ecoin-backend-status 'llama))))))
 
+;;;; Robustness: sockets, stuck jobs, reasons, timeouts, keys
+
+(ert-deftest ecoin-llama-test-cancel-while-connecting-waits-for-the-sentinel ()
+  (ecoin-llama-test--with-server (lambda (_r) '(:hang t))
+    (let* ((conn (ecoin-llama--http (ecoin-llama--target) "GET" "/slow" nil 5
+                                    #'ignore))
+           (proc (ecoin-llama--conn-process conn))
+           (orig-status (symbol-function 'process-status))
+           (orig-delete (symbol-function 'delete-process))
+           (deleted nil))
+      (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+      (cl-letf (((symbol-function 'process-status)
+                 (lambda (p) (if (eq p proc) 'connect (funcall orig-status p))))
+                ((symbol-function 'delete-process)
+                 (lambda (p) (if (eq p proc) (push p deleted) (funcall orig-delete p)))))
+        (ecoin-llama--http-cancel conn)
+        (should-not deleted)
+        (should-not (ecoin-llama-test--http-buffers))
+        (funcall (process-sentinel proc) proc "deleted\n")
+        (should (equal (list proc) deleted))
+        (should (eq #'ignore (process-sentinel proc))))
+      (when (process-live-p proc) (funcall orig-delete proc)))))
+
+(ert-deftest ecoin-llama-test-cancel-of-an-open-socket-deletes-it-at-once ()
+  (ecoin-llama-test--with-server (lambda (_r) '(:hang t))
+    (let* ((conn (ecoin-llama--http (ecoin-llama--target) "GET" "/slow" nil 5
+                                    #'ignore))
+           (proc (ecoin-llama--conn-process conn)))
+      (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+      (ecoin-llama--http-cancel conn)
+      (should-not (process-live-p proc)))))
+
+(ert-deftest ecoin-llama-test-a-raw-byte-in-the-buffer-still-gets-a-ghost ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--in-buffer (string (unibyte-char-to-multibyte 233))
+      (ecoin--request 'manual)
+      (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+      (should (equal "ghost" (ecoin-llama-test--ghost)))
+      (should-not ecoin-llama--inflight))))
+
+(ert-deftest ecoin-llama-test-a-failed-encoding-ends-the-job-with-a-reason ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((orig (symbol-function 'ecoin-llama--encode-body)))
+      (cl-letf (((symbol-function 'ecoin-llama--encode-body)
+                 (lambda (object)
+                   (if (plist-get object :prompt)
+                       (error "encoding boom")
+                     (funcall orig object)))))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin-complete)
+          (should (ecoin-llama-test--wait
+                   (lambda () (and ecoin-llama-test--messages
+                                   (null ecoin-llama--inflight)))))
+          (should (null ecoin-llama--inflight))
+          (should (= 1 (length (ecoin-llama-test--messages-matching
+                                "encoding boom"))))))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-complete)
+        (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+        (should (equal "ghost" (ecoin-llama-test--ghost)))))))
+
+(defun ecoin-llama-test--prefix-count (message)
+  "How many \"ecoin: \" prefixes MESSAGE has."
+  (1- (length (split-string message "ecoin: "))))
+
+(defun ecoin-llama-test--manual-messages (handler &optional before timeout)
+  "Messages shown for a manual request to a server scripted by HANDLER.
+BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
+  (let (shown)
+    (ecoin-llama-test--with-server handler
+      (let ((ecoin-llama-request-timeout (or timeout 2)))
+        (ecoin-llama-test--in-buffer "foo("
+          (when before (funcall before))
+          (ecoin-complete)
+          (should (ecoin-llama-test--wait
+                   (lambda () (and ecoin-llama-test--messages
+                                   (null ecoin-llama--inflight)))))
+          (should (cl-every (lambda (m) (= 1 (ecoin-llama-test--prefix-count m)))
+                            ecoin-llama-test--messages))
+          (setq shown ecoin-llama-test--messages))))
+    shown))
+
+(defun ecoin-llama-test--props-only (props-reply &optional infill-reply)
+  "Handler: /props answers PROPS-REPLY; /infill answers INFILL-REPLY or hangs."
+  (lambda (r)
+    (if (equal (plist-get r :path) ecoin-llama--path-props)
+        props-reply
+      (or infill-reply '(:hang t)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-refused-is-unreachable ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   #'ecoin-llama-test--default-handler #'ecoin-llama-test--stop)))
+    (should (string-match-p "unreachable" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-props-503-is-loading ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (lambda (_r) '(:status 503 :body (:error (:message "Loading")))))))
+    (should (string-match-p "loading" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-props-401-names-the-api-key ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (lambda (_r) '(:status 401 :body (:error (:code 401)))))))
+    (should (string-match-p "API key" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-hang-says-no-completion-within ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (ecoin-llama-test--props-only
+                    (list :body ecoin-llama-test--props))
+                   nil 0.5)))
+    (should (string-match-p "no completion within" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-empty-completion-is-no-suggestion ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (ecoin-llama-test--props-only
+                    (list :body ecoin-llama-test--props)
+                    '(:body (:content ""))))))
+    (should (equal "ecoin: no suggestion" (car messages)))))
+
+(ert-deftest ecoin-llama-test-timeouts-of-automatic-requests-are-reported-once ()
+  (let ((n 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body ecoin-llama-test--props)
+            (if (<= (cl-incf n) 2) '(:hang t) '(:body (:content "ghost")))))
+      (let ((ecoin-llama-request-timeout 0.5))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (string-match-p "no completion within" (ecoin-backend-status 'llama)))
+          (insert "x")
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (= 1 (length (ecoin-llama-test--messages-matching
+                                "ecoin-llama-request-timeout"))))
+          ;; A successful request clears the last error.
+          (insert "y")
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+          (should (string-match-p "last error none" (ecoin-backend-status 'llama))))))))
+
+(ert-deftest ecoin-llama-test-a-cancelled-request-that-times-out-is-reported-not-resent ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--props-only (list :body ecoin-llama-test--props))
+    (let ((ecoin-llama-request-timeout 0.5))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-llama-test--prime-ready)
+        (ecoin--request 'manual)
+        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+        (ecoin-backend-cancel 'llama ecoin-llama--inflight)
+        (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+        (should (equal "no completion within 0.5 s" ecoin-llama--last-error))
+        (should (= 1 (length (ecoin-llama-test--messages-matching
+                              "did not answer within 0.5 s"))))
+        (ecoin-llama-test--settle 0.3)
+        (should (= 1 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-cancelled-request-while-sleeping-is-not-resent ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--props-only
+       (list :body (plist-put (copy-sequence ecoin-llama-test--props)
+                              :is_sleeping t)))
+    (let ((ecoin-llama-request-timeout 0.5))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-llama-test--prime-ready)
+        (ecoin--request 'manual)
+        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+        (ecoin-backend-cancel 'llama ecoin-llama--inflight)
+        (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+        (should-not ecoin-llama--last-error)
+        (ecoin-llama-test--settle 0.3)
+        (should (= 1 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-failing-key-function-is-reported-once ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((ecoin-llama-api-key (lambda () (error "key function boom"))))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'auto)
+        (ecoin--request 'auto)
+        (should (= 1 (length (ecoin-llama-test--messages-matching
+                              "key function boom"))))
+        (should (= 0 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-missing-key-file-is-not-read-or-shown ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((ecoin-llama-api-key "~/ecoin-no-such-key-file-xyz"))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'auto)
+        (should (= 1 (length (ecoin-llama-test--messages-matching "is not readable"))))
+        (ecoin-llama-test--settle 0.1)
+        (should (= 0 (ecoin-llama-test--infills)))
+        (should-not (ecoin-llama-test--messages-matching
+                     "ecoin-no-such-key-file-xyz"))))))
+
+(ert-deftest ecoin-llama-test-a-router-model-not-loaded-announces-loading-once ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--router-handler
+       (list :status 400 :body ecoin-llama-test--not-loaded))
+    (let ((ecoin-llama-model "m.gguf"))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'manual)
+        (should (ecoin-llama-test--wait (lambda () (= 1 (ecoin-llama-test--infills)))))
+        (should (= 1 (length (ecoin-llama-test--messages-matching "loading"))))
+        (should-not (ecoin-llama-test--messages-matching "waking"))))))
+
 (provide 'ecoin-llama-test)
 ;;; ecoin-llama-test.el ends here
