@@ -3281,33 +3281,34 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
       (dolist (hook window-hooks)
         (add-hook hook #'ecoin-llama--on-window-change)))))
 
-(ert-deftest ecoin-llama-test-a-kill-that-appends-to-another-copy-is-not-credited ()
+(defun ecoin-llama-test--run-in (buffer command thunk)
+  "Call THUNK in BUFFER between the command hooks, as if it were COMMAND."
+  (with-current-buffer buffer
+    (let ((this-command command))
+      (run-hooks 'pre-command-hook)
+      (funcall thunk)
+      (run-hooks 'post-command-hook))))
+
+(ert-deftest ecoin-llama-test-text-from-an-excluded-file-is-not-credited-to-another ()
   (ecoin-llama-test--with-dir dir
-    ;; Not excluded here: the copy from .env is a real kill source.
-    (let* ((ecoin-exclude-file-regexps nil)
-           (env (ecoin-llama-test--file dir ".env" "A=1\nB=2\nC=3\nD=4\n"))
-           (notes (ecoin-llama-test--file dir "notes.txt" "one\ntwo\nthree\nfour\n"))
-           (run (lambda (buffer command thunk)
-                  (with-current-buffer buffer
-                    (let ((this-command command))
-                      (run-hooks 'pre-command-hook)
-                      (funcall thunk)
-                      (run-hooks 'post-command-hook))))))
-      (funcall run env 'kill-ring-save
-               (lambda () (kill-ring-save (point-min) (point-max))))
-      ;; A command that leaves the kill ring alone keeps the recorded source.
-      (funcall run notes 'kill-ring-save #'ignore)
-      ;; Appending to the copy of .env from notes.txt.
-      (funcall run notes 'kill-region
-               (lambda ()
-                 (let ((last-command 'kill-region))
-                   (kill-region (point-min) (+ (point-min) 4)))))
+    (let ((env (ecoin-llama-test--file dir ".env" "A=1\nB=2\nC=3\nD=4\n"))
+          (notes (ecoin-llama-test--file dir "notes.txt" "one\ntwo\nthree\nfour\n")))
+      (ecoin-llama-test--run-in env 'kill-ring-save
+                                (lambda () (kill-ring-save (point-min) (point-max))))
+      ;; As M-w without a region does: the head is still the text from .env.
+      (ecoin-llama-test--run-in notes 'kill-ring-save #'ignore)
       (ecoin-llama--poll-kill)
-      (should-not (ecoin-llama-test--queue env))
       (should-not (ecoin-llama-test--queue notes))
-      ;; A normal copy from notes.txt is still picked.
-      (funcall run notes 'kill-ring-save
-               (lambda () (kill-new (concat (ecoin-llama-test--code "n" 5) "\n"))))
+      (ecoin-llama-test--run-in notes 'kill-region
+                                (lambda ()
+                                  (let ((last-command 'kill-region))
+                                    (kill-region (point-min) (+ (point-min) 4)))))
+      (should (string-prefix-p "A=1" (car kill-ring)))
+      (ecoin-llama--poll-kill)
+      (should-not (ecoin-llama-test--queue notes))
+      (ecoin-llama-test--run-in
+       notes 'kill-ring-save
+       (lambda () (kill-new (concat (ecoin-llama-test--code "n" 5) "\n"))))
       (ecoin-llama--poll-kill)
       (should (equal '("notes.txt")
                      (mapcar (lambda (c) (plist-get c :filename))
