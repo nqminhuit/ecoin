@@ -340,6 +340,53 @@
     (ecoin-accept)
     (should (equal "feat(doom): x" (buffer-string)))))
 
+;; The post-command hook must not take the ghost's own invisible overlay for a
+;; fold, so these run commands through the real hooks.
+(defun ecoin-test--command (command)
+  "Call COMMAND between the command hooks, as the command loop does."
+  (let ((this-command command))
+    (run-hooks 'pre-command-hook)
+    (call-interactively command)
+    (run-hooks 'post-command-hook)))
+
+(ert-deftest ecoin-test-accept-word-repeats-while-text-is-hidden ()
+  (ecoin-test--with-buffer "feat()"
+    (goto-char 6)
+    (setq ecoin-test--items (list (ecoin-test--item "a, b): x" (point-max))))
+    (ecoin--request 'manual)
+    (dolist (step '(("feat(a)" . ", b): x") ("feat(a,)" . " b): x")
+                    ("feat(a, b)" . "): x") ("feat(a, b))" . ": x")
+                    ("feat(a, b):)" . " x") ("feat(a, b): x" . nil)))
+      (ecoin-test--command #'ecoin-accept-word)
+      (should (equal (car step) (buffer-string)))
+      (should (equal (cdr step) (ecoin-test--ghost)))
+      (should (equal (and (cdr step) ")") (ecoin-test--hidden))))))
+
+(ert-deftest ecoin-test-cycling-and-typing-keep-a-ghost-that-hides-text ()
+  (ecoin-test--with-buffer "feat()"
+    (goto-char 6)
+    (setq ecoin-test--items (list (ecoin-test--item "one):" (point-max))
+                                  (ecoin-test--item "two):" (point-max))))
+    (ecoin--request 'manual)
+    (ecoin-test--command #'ecoin-next)
+    (should (equal "two):" (ecoin-test--ghost)))
+    (let ((last-command-event ?t))
+      (ecoin-test--command #'self-insert-command))
+    (should (equal "feat(t)" (buffer-string)))
+    (should (equal "wo):" (ecoin-test--ghost)))
+    (should (equal ")" (ecoin-test--hidden)))))
+
+(ert-deftest ecoin-test-folded-text-at-point-is-still-quiet ()
+  (ecoin-test--with-buffer "foo bar"
+    (goto-char 4)
+    (should (ecoin--allowed-p))
+    (let ((fold (make-overlay 4 8)))
+      (overlay-put fold 'invisible t)
+      (should-not (ecoin--allowed-p))
+      (delete-overlay fold))
+    (put-text-property 4 8 'invisible t)
+    (should-not (ecoin--allowed-p))))
+
 (ert-deftest ecoin-test-typing-the-ghost-keeps-the-text-hidden ()
   (ecoin-test--with-buffer "feat()"
     (goto-char 6)
