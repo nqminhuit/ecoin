@@ -216,6 +216,7 @@ Lower than for a user request because a prefetch holds the single flight."
 (defvar ecoin-llama--prev-buffer nil "Buffer that was selected at the last switch.")
 (defvar ecoin-llama--kill-source nil "(BUFFER . TEXT) of the last copy or kill.")
 (defvar ecoin-llama--seen-kill nil "The `kill-ring' head the ring timer saw last.")
+(defvar ecoin-llama--kill-head nil "The `kill-ring' head before the current command.")
 (defvar ecoin-llama--last-ring nil "(RING . BUFFER) of the latest completion request.")
 (defvar ecoin-llama--warmed nil "Id of the extra context the last warm-up carried.")
 (defvar ecoin-llama--last-warmup nil "Plist (:chunks :chars :ms) of the last warm-up.")
@@ -1462,7 +1463,7 @@ accepting all of it."
 
 (cl-defstruct (ecoin-llama--ring (:constructor ecoin-llama--make-ring))
   "Extra context of one project.  CHUNKS and QUEUE are oldest first.
-Each chunk is (:filename REL :text STR :time T).  VERSION counts changes of
+Each chunk is (:filename REL :file ABS :text STR :time T).  VERSION counts changes of
 CHUNKS; MEMO caches the serialized extra; FAR marks the last far pick."
   chunks queue (version 0) memo far)
 
@@ -1556,12 +1557,21 @@ Nil when the ring is off."
   "Effective `ecoin-llama-extra-max-chars' after the halvings of this session."
   (ash ecoin-llama-extra-max-chars (- ecoin-llama--halvings)))
 
+(defun ecoin-llama--excluded-chunk-p (chunk)
+  "Non-nil if the file CHUNK came from is excluded now."
+  (when-let* ((file (plist-get chunk :file)))
+    (or (ecoin--excluded-file-p file)
+        (when-let* ((buffer (get-file-buffer file)))
+          (with-current-buffer buffer (ecoin--excluded-p))))))
+
 (defun ecoin-llama--serialize (chunks)
   "Vector of the objects sent for CHUNKS, oldest first, under the char cap.
 The newest chunks win: older ones are dropped until the text fits."
   (let ((budget (ecoin-llama--extra-cap))
         (kept nil))
-    (cl-loop for chunk in (reverse (last chunks (max 0 ecoin-llama-ring-chunks)))
+    (cl-loop for chunk in (reverse (last (seq-remove #'ecoin-llama--excluded-chunk-p
+                                                     chunks)
+                                         (max 0 ecoin-llama-ring-chunks)))
              do (setq budget (- budget (length (plist-get chunk :text))))
              while (>= budget 0)
              do (push (list :filename (plist-get chunk :filename)
@@ -1576,7 +1586,8 @@ rings with the same text share cache entries and an empty ring changes none."
   (if (null ring)
       (cons [] nil)
     (let ((stamp (list (ecoin-llama--ring-version ring)
-                       (ecoin-llama--extra-cap) ecoin-llama-ring-chunks)))
+                       (ecoin-llama--extra-cap) ecoin-llama-ring-chunks
+                       ecoin-exclude-file-regexps ecoin-exclude-functions)))
       (if (equal (car (ecoin-llama--ring-memo ring)) stamp)
           (cdr (ecoin-llama--ring-memo ring))
         (let* ((vector (ecoin-llama--serialize (ecoin-llama--ring-chunks ring)))
@@ -1663,15 +1674,18 @@ dropped."
           t)))))
 
 (defun ecoin-llama--pick (ring name text evict)
-  "Queue TEXT, from the file NAME, in RING as a chunk."
-  (when (and (>= (cl-count ?\n text) ecoin-llama--pick-min-lines)
-             (string-match-p "[[:alnum:]_]" text)
-             (ecoin-llama--enqueue
-              ring (list :filename name :text text :time (float-time)) evict))
-    (ecoin--log "ring: picked %d lines; %d queued, %d in the ring"
-                (cl-count ?\n text)
-                (length (ecoin-llama--ring-queue ring))
-                (length (ecoin-llama--ring-chunks ring)))))
+  "Queue TEXT, from the current buffer's file NAME, in RING as a chunk."
+  (let ((text (ecoin--json-safe text)))
+    (when (and (>= (cl-count ?\n text) ecoin-llama--pick-min-lines)
+               (string-match-p "[[:alnum:]_]" text)
+               (ecoin-llama--enqueue
+                ring (list :filename (ecoin--json-safe name) :file buffer-file-name
+                           :text text :time (float-time))
+                evict))
+      (ecoin--log "ring: picked %d lines; %d queued, %d in the ring"
+                  (cl-count ?\n text)
+                  (length (ecoin-llama--ring-queue ring))
+                  (length (ecoin-llama--ring-chunks ring))))))
 
 (defun ecoin-llama--point-of (buffer)
   "Point of BUFFER as the user sees it."
@@ -1792,13 +1806,30 @@ Far chunks are skipped, not evicting, when similar to a known one."
   (when (bound-and-true-p ecoin-mode)
     (ecoin--hook #'ecoin-llama--pick-around-point (current-buffer) t)))
 
+(defun ecoin-llama--before-command ()
+  "Hook: remember the `kill-ring' head, to tell what the command changed."
+  (setq ecoin-llama--kill-head (car kill-ring)))
+
+(defun ecoin-llama--appended-p (old new)
+  "Non-nil if the kill NEW was made by appending to the kill OLD."
+  (and (stringp old)
+       (not (string-empty-p old))
+       (or (string-prefix-p old new) (string-suffix-p old new))))
+
 (defun ecoin-llama--on-command ()
   "Hook: remember which buffer a copy or kill came from, if it may be used."
-  (when (and (memq this-command ecoin-llama--kill-commands)
-             (stringp (car kill-ring)))
-    (setq ecoin-llama--kill-source
-          (and (ignore-errors (ecoin-llama--source-p))
-               (cons (current-buffer) (car kill-ring))))))
+  (let ((old ecoin-llama--kill-head)
+        (head (car kill-ring)))
+    (when (and (memq this-command ecoin-llama--kill-commands)
+               (stringp head)
+               (not (eq head old)))
+      (setq ecoin-llama--kill-source
+            ;; An appended kill still holds the old text, wherever it was from.
+            (and (or (not (ecoin-llama--appended-p old head))
+                     (and (eq (car ecoin-llama--kill-source) (current-buffer))
+                          (eq (cdr ecoin-llama--kill-source) old)))
+                 (ignore-errors (ecoin-llama--source-p))
+                 (cons (current-buffer) head))))))
 
 (defun ecoin-llama--poll-kill ()
   "Pick from `kill-ring' when its head changed and the source is known."
@@ -1816,6 +1847,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
               (ecoin-llama--pick ring name (ecoin-llama--yank-text head) t))))))))
 
 (add-hook 'after-save-hook #'ecoin-llama--on-save)
+(add-hook 'pre-command-hook #'ecoin-llama--before-command)
 (add-hook 'post-command-hook #'ecoin-llama--on-command)
 (add-hook 'window-buffer-change-functions #'ecoin-llama--on-window-change)
 (add-hook 'window-selection-change-functions #'ecoin-llama--on-window-change)
@@ -1823,6 +1855,7 @@ Far chunks are skipped, not evicting, when similar to a known one."
 (defun ecoin-llama-unload-function ()
   "Remove the hooks of the ring; called by `unload-feature'."
   (remove-hook 'after-save-hook #'ecoin-llama--on-save)
+  (remove-hook 'pre-command-hook #'ecoin-llama--before-command)
   (remove-hook 'post-command-hook #'ecoin-llama--on-command)
   (remove-hook 'window-buffer-change-functions #'ecoin-llama--on-window-change)
   (remove-hook 'window-selection-change-functions #'ecoin-llama--on-window-change)
