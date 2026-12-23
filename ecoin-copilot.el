@@ -85,7 +85,11 @@ A plain file or symlink is deleted, a directory only when it holds no files."
   "Non-nil once the server has sent `didChangeStatus/v2'.")
 (defvar ecoin-copilot--workspace-folders nil "Folder URIs already announced to the server.")
 
-(defvar-local ecoin-copilot--opened nil "Non-nil once didOpen was sent for this buffer.")
+(defvar ecoin-copilot--incremental nil "Non-nil if the server takes incremental changes.")
+
+(defvar-local ecoin-copilot--document nil
+  "(BUFFER . URI) of the document opened on the server, or nil.")
+(defvar-local ecoin-copilot--synced-text nil "Document text as the server has it.")
 (defvar-local ecoin-copilot--version 0 "LSP document version.")
 (defvar-local ecoin-copilot--synced-tick nil "`buffer-chars-modified-tick' at last sync.")
 
@@ -168,10 +172,12 @@ A plain file or symlink is deleted, a directory only when it holds no files."
           ecoin-copilot--status nil
           ecoin-copilot--status-message nil
           ecoin-copilot--status-v2 nil
-          ecoin-copilot--workspace-folders nil)
+          ecoin-copilot--workspace-folders nil
+          ecoin-copilot--incremental nil)
     (dolist (buf (buffer-list))
       (with-current-buffer buf
-        (setq ecoin-copilot--opened nil)))
+        (setq ecoin-copilot--document nil
+              ecoin-copilot--synced-text nil)))
     (force-mode-line-update t)))
 
 (defun ecoin-copilot--drop ()
@@ -202,6 +208,11 @@ A plain file or symlink is deleted, a directory only when it holds no files."
   (if (slot-exists-p 'jsonrpc-process-connection '-events-buffer-config)
       (list :events-buffer-config '(:size 0 :format full))
     (list :events-buffer-scrollback-size 0)))
+
+(defun ecoin-copilot--incremental-p (result)
+  "Non-nil if the `initialize' RESULT asks for incremental document sync."
+  (let ((sync (plist-get (plist-get result :capabilities) :textDocumentSync)))
+    (eql 2 (if (consp sync) (plist-get sync :change) sync))))
 
 (defun ecoin-copilot--start ()
   "Start the server and begin the LSP handshake without waiting for it."
@@ -235,10 +246,11 @@ A plain file or symlink is deleted, a directory only when it holds no files."
            :rootUri nil
            :workspaceFolders [])
      :success-fn
-     (lambda (_res)
+     (lambda (res)
        (when (eq conn ecoin-copilot--connection)
          (jsonrpc-notify conn :initialized (make-hash-table))
-         (setq ecoin-copilot--ready t
+         (setq ecoin-copilot--incremental (ecoin-copilot--incremental-p res)
+               ecoin-copilot--ready t
                ecoin-copilot--failure nil)
          (force-mode-line-update t)
          (ecoin--message "server ready")))
@@ -307,10 +319,14 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
 
 ;;;; Positions, URIs, language ids
 
+(defun ecoin-copilot--utf16-width (char)
+  "Number of UTF-16 code units the server holds for CHAR."
+  ;; Raw bytes (#x3fff80 up) are sent as U+FFFD, which is one unit.
+  (if (< #xffff char #x3fff80) 2 1))
+
 (defun ecoin-copilot--utf16-length (string)
   "Length of STRING in UTF-16 code units."
-  (+ (length string)
-     (cl-count-if (lambda (c) (> c #xFFFF)) string)))
+  (cl-loop for c across string sum (ecoin-copilot--utf16-width c)))
 
 (defun ecoin-copilot--lsp-position (&optional pos)
   "Convert buffer position POS (default point) to an LSP position plist."
@@ -331,7 +347,7 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
       (forward-line (plist-get position :line))
       (let ((units (plist-get position :character)))
         (while (and (> units 0) (not (eolp)))
-          (cl-decf units (if (> (char-after) #xFFFF) 2 1))
+          (cl-decf units (ecoin-copilot--utf16-width (char-after)))
           (forward-char 1)))
       (point))))
 
@@ -365,7 +381,9 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
 ;;;; Document sync
 
 (defun ecoin-copilot--buffer-text ()
-  (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
+  (save-restriction
+    (widen)
+    (ecoin--json-safe (buffer-substring-no-properties (point-min) (point-max)))))
 
 (defun ecoin-copilot--announce-workspace ()
   "Tell the server about this buffer's project root, once."
@@ -383,32 +401,98 @@ Blocks for up to 30 seconds, so only interactive commands may call this."
                                                       (directory-file-name root))))
                           :removed []))))))
 
+(defun ecoin-copilot--common-suffix (old new limit)
+  "Length of the common suffix of strings OLD and NEW, at most LIMIT."
+  (let ((low 0)
+        (high limit)
+        (old-length (length old))
+        (new-length (length new)))
+    (while (< low high)
+      (let ((mid (/ (+ low high 1) 2)))
+        (if (eq t (compare-strings old (- old-length mid) old-length
+                                   new (- new-length mid) new-length))
+            (setq low mid)
+          (setq high (1- mid)))))
+    low))
+
+(defun ecoin-copilot--end-position (start text)
+  "The LSP position just after TEXT, when TEXT begins at position START."
+  (let ((lines (cl-count ?\n text)))
+    (if (zerop lines)
+        (list :line (plist-get start :line)
+              :character (+ (plist-get start :character)
+                            (ecoin-copilot--utf16-length text)))
+      (list :line (+ (plist-get start :line) lines)
+            :character (ecoin-copilot--utf16-length
+                        (substring text (1+ (string-match-p "\n[^\n]*\\'" text))))))))
+
+(defun ecoin-copilot--content-change (old new)
+  "The LSP change turning the server's text OLD into NEW, the current buffer's."
+  ;; A carriage return ends an LSP line but not ours, so ranges would be off.
+  (if (or (not ecoin-copilot--incremental)
+          (string-search "\r" old)
+          (string-search "\r" new))
+      (list :text new)
+    (let* ((compared (compare-strings old nil nil new nil nil))
+           (prefix (if (eq compared t) (length old) (1- (abs compared))))
+           (suffix (ecoin-copilot--common-suffix
+                    old new (- (min (length old) (length new)) prefix)))
+           (start (ecoin-copilot--lsp-position (1+ prefix))))
+      (list :range (list :start start
+                         :end (ecoin-copilot--end-position
+                               start (substring old prefix (- (length old) suffix))))
+            :text (substring new prefix (- (length new) suffix))))))
+
+(defun ecoin-copilot--open (uri)
+  "Send `didOpen' for the current buffer as URI."
+  (ecoin-copilot--announce-workspace)
+  (let ((text (ecoin-copilot--buffer-text)))
+    (setq ecoin-copilot--version 0)
+    (ecoin-copilot--notify :textDocument/didOpen
+                           (list :textDocument (list :uri uri
+                                                     :languageId (ecoin-copilot--language-id)
+                                                     :version ecoin-copilot--version
+                                                     :text text)))
+    ;; Only now: a failed `didOpen' has to be sent again.
+    (setq ecoin-copilot--document (cons (current-buffer) uri)
+          ecoin-copilot--synced-text text
+          ecoin-copilot--synced-tick (buffer-chars-modified-tick))))
+
+(defun ecoin-copilot--change (uri)
+  "Send what changed in the current buffer, opened as URI, since the last sync."
+  (unless (eq ecoin-copilot--synced-tick (buffer-chars-modified-tick))
+    (let ((text (ecoin-copilot--buffer-text)))
+      (unless (string= text ecoin-copilot--synced-text)
+        (cl-incf ecoin-copilot--version)
+        (ecoin-copilot--notify
+         :textDocument/didChange
+         (list :textDocument (list :uri uri :version ecoin-copilot--version)
+               :contentChanges (vector (ecoin-copilot--content-change
+                                        ecoin-copilot--synced-text text)))))
+      (setq ecoin-copilot--synced-text text
+            ecoin-copilot--synced-tick (buffer-chars-modified-tick)))))
+
 (defun ecoin-copilot--sync ()
   "Make sure the server has the current buffer contents."
-  (cond
-   ((not ecoin-copilot--opened)
-    (ecoin-copilot--announce-workspace)
-    (setq ecoin-copilot--version 0
-          ecoin-copilot--synced-tick (buffer-chars-modified-tick)
-          ecoin-copilot--opened t)
-    (ecoin-copilot--notify :textDocument/didOpen
-                   (list :textDocument (list :uri (ecoin-copilot--uri)
-                                             :languageId (ecoin-copilot--language-id)
-                                             :version ecoin-copilot--version
-                                             :text (ecoin-copilot--buffer-text)))))
-   ((not (eq ecoin-copilot--synced-tick (buffer-chars-modified-tick)))
-    (cl-incf ecoin-copilot--version)
-    (setq ecoin-copilot--synced-tick (buffer-chars-modified-tick))
-    (ecoin-copilot--notify :textDocument/didChange
-                   (list :textDocument (list :uri (ecoin-copilot--uri) :version ecoin-copilot--version)
-                         :contentChanges (vector (list :text (ecoin-copilot--buffer-text)))))))
-  (ecoin-copilot--notify :textDocument/didFocus (list :textDocument (list :uri (ecoin-copilot--uri)))))
+  (let ((uri (ecoin-copilot--uri)))
+    ;; A renamed buffer is a new document; a clone's inherited state is not its own.
+    (unless (equal ecoin-copilot--document (cons (current-buffer) uri))
+      (ecoin-copilot--close))
+    (if ecoin-copilot--document
+        (ecoin-copilot--change uri)
+      (ecoin-copilot--open uri))
+    (ecoin-copilot--notify :textDocument/didFocus (list :textDocument (list :uri uri)))))
 
 (defun ecoin-copilot--close ()
-  (when (and ecoin-copilot--opened ecoin-copilot--connection (jsonrpc-running-p ecoin-copilot--connection))
-    (ignore-errors
-      (ecoin-copilot--notify :textDocument/didClose (list :textDocument (list :uri (ecoin-copilot--uri))))))
-  (setq ecoin-copilot--opened nil))
+  "Close the current buffer's document on the server, if it has one."
+  (pcase ecoin-copilot--document
+    (`(,(pred (eq (current-buffer))) . ,uri)
+     (when (ecoin-copilot--live-p)
+       (ignore-errors
+         (ecoin-copilot--notify :textDocument/didClose
+                                (list :textDocument (list :uri uri)))))))
+  (setq ecoin-copilot--document nil
+        ecoin-copilot--synced-text nil))
 
 ;;;; Completion items
 
@@ -440,33 +524,38 @@ no longer extend the buffer are dropped."
   "Ask the server for suggestions for REQUEST at point in the current buffer.
 CALLBACK receives the converted items, or nil and a reason."
   (if-let* ((conn (ecoin-copilot--conn)))
-      (let ((buf (ecoin-request-buffer request))
-            (pos (ecoin-request-point request))
-            (tick (ecoin-request-tick request)))
+      (let* ((buf (ecoin-request-buffer request))
+             (pos (ecoin-request-point request))
+             (tick (ecoin-request-tick request))
+             (fail (lambda (reason)
+                     (when (ecoin--unchanged-p buf pos tick)
+                       (funcall callback nil reason)))))
         (ecoin-copilot--sync)
-        (jsonrpc-async-request
-         conn :textDocument/inlineCompletion
-         (list :textDocument (list :uri (ecoin-copilot--uri)
-                                   :version ecoin-copilot--version)
-               :position (ecoin-copilot--lsp-position pos)
-               :context (list :triggerKind
-                              (if (eq (ecoin-request-trigger request) 'manual) 1 2))
-               :formattingOptions (list :tabSize (ecoin-copilot--indent-width)
-                                        :insertSpaces (if indent-tabs-mode :json-false t)))
-         :success-fn
-         (lambda (result)
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               ;; The conversion reads point, so it is only valid while the
-               ;; buffer is as it was; the core re-checks on delivery.
-               (when (and (= (point) pos) (= tick (buffer-chars-modified-tick)))
-                 (funcall callback (ecoin-copilot--items result))))))
-         :error-fn
-         (lambda (err)
-           (unless (eq (plist-get err :code) -32800) ; RequestCancelled
-             (ecoin--log "completion error: %s" (plist-get err :message))))
-         :timeout-fn #'ignore
-         :timeout 20))
+        (let ((sent (jsonrpc-async-request
+                     conn :textDocument/inlineCompletion
+                     (list :textDocument (list :uri (ecoin-copilot--uri)
+                                               :version ecoin-copilot--version)
+                           :position (ecoin-copilot--lsp-position pos)
+                           :context (list :triggerKind
+                                          (if (eq (ecoin-request-trigger request) 'manual) 1 2))
+                           :formattingOptions
+                           (list :tabSize (ecoin-copilot--indent-width)
+                                 :insertSpaces (if indent-tabs-mode :json-false t)))
+                     :success-fn
+                     (lambda (result)
+                       ;; The conversion reads point, so the buffer has to be as it was.
+                       (when (ecoin--unchanged-p buf pos tick)
+                         (with-current-buffer buf
+                           (funcall callback (ecoin-copilot--items result)))))
+                     :error-fn
+                     (lambda (err)
+                       (unless (eq (plist-get err :code) -32800) ; RequestCancelled
+                         (ecoin--log "completion error: %s" (plist-get err :message))
+                         (funcall fail (plist-get err :message))))
+                     :timeout-fn (lambda () (funcall fail "Copilot did not answer in time"))
+                     :timeout 20)))
+          ;; Only newer jsonrpc versions return the request id.
+          (and (consp sent) (cons conn (car sent)))))
     (funcall callback nil (or ecoin-copilot--failure
                               "still connecting to the Copilot server; try again in a moment"))
     nil))
@@ -486,6 +575,11 @@ CALLBACK receives the converted items, or nil and a reason."
 (cl-defmethod ecoin-backend-mode-line ((_backend (eql 'copilot)))
   "Mark a failed or signed-out server.  No I/O, since redisplay calls this."
   (and (or ecoin-copilot--failure (ecoin-copilot--signed-out-p)) "[!]"))
+
+(cl-defmethod ecoin-backend-cancel ((_backend (eql 'copilot)) handle)
+  "Ask the server to drop the request HANDLE, a (CONNECTION . ID)."
+  (when (and handle (eq (car handle) ecoin-copilot--connection) (ecoin-copilot--live-p))
+    (jsonrpc-notify (car handle) :$/cancelRequest (list :id (cdr handle)))))
 
 (cl-defmethod ecoin-backend-disable-buffer ((_backend (eql 'copilot)))
   "Tell the server the current buffer is closed."
