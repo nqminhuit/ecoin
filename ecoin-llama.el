@@ -504,8 +504,16 @@ Emacs 28 and 29, and concatenating that would make the request multibyte."
   "Close CONN's socket and kill its buffer without running any callback."
   (when-let* ((proc (ecoin-llama--conn-process conn)))
     (set-process-filter proc #'ignore)
-    (set-process-sentinel proc #'ignore)
-    (delete-process proc))
+    (if (eq (process-status proc) 'connect)
+        ;; Deleting while the asynchronous host lookup finishes can hang Emacs.
+        (progn
+          ;; Killing the connection's buffer would delete an attached process.
+          (set-process-buffer proc nil)
+          (set-process-sentinel proc (lambda (p _event)
+                                       (set-process-sentinel p #'ignore)
+                                       (delete-process p))))
+      (set-process-sentinel proc #'ignore)
+      (delete-process proc)))
   (when (buffer-live-p (ecoin-llama--conn-buffer conn))
     (let ((kill-buffer-query-functions nil))
       (kill-buffer (ecoin-llama--conn-buffer conn))))
