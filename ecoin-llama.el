@@ -1325,16 +1325,19 @@ accepting must replace."
 ;;;; Cache
 
 (defconst ecoin-llama--cache-separator "\x1e"
-  "Between the text before point and the suffix in a cache key.")
+  "Between the prefix and the suffix in a cache key.")
 (defconst ecoin-llama--cache-max-contents 3
-  "Raw completions kept per key.")
+  "Raw completions kept per key and middle.")
+(defconst ecoin-llama--cache-max-middles 16
+  "Middles kept per key.")
 (defconst ecoin-llama--cache-shifted-keys 3
   "Keys stored per answer with the first 1..N prefix lines dropped.")
 (defconst ecoin-llama--typed-back-max 128
   "Characters before point the typed-through lookup looks back over.")
 
 (defvar ecoin-llama--cache (make-hash-table :test #'equal)
-  "Key (sha256 of a context) to a list of raw /infill contents, newest first.")
+  "Key (sha256 of prefix and suffix) to a list of (MIDDLE . CONTENTS).
+CONTENTS are raw /infill answers; both lists are newest first.")
 (defvar ecoin-llama--cache-order nil
   "Cache keys, most recently used first.")
 
@@ -1346,14 +1349,14 @@ accepting must replace."
 (defconst ecoin-llama--extra-separator "\x1d"
   "Between the extra-context id and the rest of a cache key.")
 
-(defun ecoin-llama--cache-key (before suffix &optional extra-id)
-  "Key of the text BEFORE point (prefix and middle) with SUFFIX after it.
+(defun ecoin-llama--cache-key (prefix suffix &optional extra-id)
+  "Key of the lines PREFIX above point's line with SUFFIX after point.
 EXTRA-ID identifies the extra context the answer was computed with, since
 the server's prompt starts with it; nil (no extra) gives the plain key."
   (secure-hash 'sha256 (encode-coding-string
                         (concat (and extra-id
                                      (concat extra-id ecoin-llama--extra-separator))
-                                before ecoin-llama--cache-separator suffix)
+                                prefix ecoin-llama--cache-separator suffix)
                         'utf-8 t)))
 
 (defun ecoin-llama--cache-touch (key)
@@ -1361,11 +1364,15 @@ the server's prompt starts with it; nil (no extra) gives the plain key."
   (setq ecoin-llama--cache-order
         (cons key (delete key ecoin-llama--cache-order))))
 
-(defun ecoin-llama--cache-put (key contents)
-  "Add CONTENTS, raw strings, under KEY and evict the least recently used."
-  (puthash key (seq-take (seq-uniq (append contents (gethash key ecoin-llama--cache)))
-                         ecoin-llama--cache-max-contents)
-           ecoin-llama--cache)
+(defun ecoin-llama--cache-put (key middle contents)
+  "Add CONTENTS, raw strings, for MIDDLE under KEY; evict the least recently used."
+  (let* ((entries (gethash key ecoin-llama--cache))
+         (old (assoc middle entries))
+         (new (cons middle (seq-take (seq-uniq (append contents (cdr old)))
+                                     ecoin-llama--cache-max-contents))))
+    (puthash key (seq-take (cons new (remove old entries))
+                           ecoin-llama--cache-max-middles)
+             ecoin-llama--cache))
   (ecoin-llama--cache-touch key)
   (while (> (length ecoin-llama--cache-order) (max 1 ecoin-llama-cache-size))
     (remhash (car (last ecoin-llama--cache-order)) ecoin-llama--cache)
@@ -1383,7 +1390,7 @@ a hit survives the prefix window shifting after a newline."
     (when contents
       (while prefix
         (ecoin-llama--cache-put
-         (ecoin-llama--cache-key (concat prefix middle) suffix id) contents)
+         (ecoin-llama--cache-key prefix suffix id) middle contents)
         (let ((nl (and (< n ecoin-llama--cache-shifted-keys)
                        (string-search "\n" prefix))))
           (setq prefix (and nl (substring prefix (1+ nl)))
@@ -1391,45 +1398,57 @@ a hit survives the prefix window shifting after a newline."
 
 (defun ecoin-llama--cache-has-p (ctx)
   "Non-nil if the exact context CTX is cached."
-  (gethash (ecoin-llama--cache-key (concat (plist-get ctx :prefix)
-                                           (plist-get ctx :middle))
-                                   (plist-get ctx :suffix)
-                                   (plist-get ctx :extra-id))
-           ecoin-llama--cache))
+  (assoc (plist-get ctx :middle)
+         (gethash (ecoin-llama--cache-key (plist-get ctx :prefix)
+                                          (plist-get ctx :suffix)
+                                          (plist-get ctx :extra-id))
+                  ecoin-llama--cache)))
 
-(defun ecoin-llama--cache-typed-through (before suffix &optional extra-id)
-  "Items for text BEFORE point (prefix and middle) from an older shorter context.
+(defun ecoin-llama--cache-typed-through (prefix middle suffix &optional extra-id)
+  "Items for MIDDLE after the lines PREFIX from an older shorter context.
 SUFFIX follows point; only answers computed with the same EXTRA-ID count.
 Return the post-processed items of the longest cached remainder that is
 still a ghost, or nil.  The chars typed since are removed from the front."
-  (let ((n (length before)) (candidates nil))
-    (cl-loop for i from 1 to (min ecoin-llama--typed-back-max n)
-             for key = (ecoin-llama--cache-key (substring before 0 (- n i))
-                                               suffix extra-id)
-             for hit = (gethash key ecoin-llama--cache)
-             for typed = (and hit (substring before (- n i)))
-             do (dolist (c hit)
-                  (when (and (string-prefix-p typed c) (> (length c) i))
-                    (push (cons (substring c i) key) candidates))))
+  (let ((head prefix) (rest middle) (candidates nil))
+    ;; Move one line at a time from HEAD to REST, the text a cached middle starts.
+    (while rest
+      (let ((key (ecoin-llama--cache-key head suffix extra-id)))
+        (pcase-dolist (`(,old . ,contents) (gethash key ecoin-llama--cache))
+          (let ((back (- (length rest) (length old))))
+            (when (and (< 0 back) (<= back ecoin-llama--typed-back-max)
+                       (string-prefix-p old rest))
+              (let ((typed (substring rest (length old))))
+                (dolist (c contents)
+                  (when (and (string-prefix-p typed c) (> (length c) back))
+                    (push (cons (substring c back) key) candidates))))))))
+      (if (or (string-empty-p head)
+              (>= (length rest) ecoin-llama--typed-back-max))
+          (setq rest nil)
+        (let* ((nl (cl-position ?\n head :from-end t :end (1- (length head))))
+               (cut (if nl (1+ nl) 0)))
+          (setq rest (concat (substring head cut) rest)
+                head (substring head 0 cut)))))
     (setq candidates (sort candidates (lambda (a b) (> (length (car a))
                                                        (length (car b))))))
-    (cl-loop for (rest . key) in candidates
-             for items = (ecoin-llama--items (list rest))
+    (cl-loop for (remainder . key) in candidates
+             for items = (ecoin-llama--items (list remainder))
              when items do (ecoin-llama--cache-touch key) and return items)))
 
 (defun ecoin-llama--cache-lookup (ctx)
   "Look up the context CTX at point.  Return (ITEMS) on a hit, else nil.
 Exact key first, then typed-through reuse."
-  (let* ((before (concat (plist-get ctx :prefix) (plist-get ctx :middle)))
+  (let* ((prefix (plist-get ctx :prefix))
+         (middle (plist-get ctx :middle))
          (suffix (plist-get ctx :suffix))
          (id (plist-get ctx :extra-id))
-         (key (ecoin-llama--cache-key before suffix id)))
-    (if-let* ((hit (gethash key ecoin-llama--cache)))
+         (key (ecoin-llama--cache-key prefix suffix id)))
+    (if-let* ((hit (assoc middle (gethash key ecoin-llama--cache))))
         (progn (ecoin-llama--cache-touch key)
                (ecoin-llama--stat-count 'exact)
-               (list (ecoin-llama--items hit)))
+               (list (ecoin-llama--items (cdr hit))))
       (when (> (hash-table-count ecoin-llama--cache) 0)
-        (when-let* ((items (ecoin-llama--cache-typed-through before suffix id)))
+        (when-let* ((items (ecoin-llama--cache-typed-through
+                            prefix middle suffix id)))
           (ecoin-llama--stat-count 'typed)
           (list items))))))
 
