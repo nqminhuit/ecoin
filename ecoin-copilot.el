@@ -67,15 +67,16 @@ A plain file or symlink is deleted, a directory only when it holds no files."
 (defvar ecoin-copilot--connection nil "The `jsonrpc-connection' to the server, or nil.")
 (defvar ecoin-copilot--ready nil "Non-nil once the server has answered `initialize'.")
 (defvar ecoin-copilot--last-connect-attempt nil
-  "`float-time' of the last connection attempt.
-Used by `ecoin-copilot--connect-backoff'.")
+  "`float-time' of the last connection attempt.")
+(defvar ecoin-copilot--failure nil
+  "Why the server last failed to start, as plain text, or nil.")
 
+;; Without it a server that dies on startup is respawned on every keystroke.
 (defconst ecoin-copilot--connect-backoff 5
-  "Seconds before retrying a server that failed to come up.
+  "Seconds before retrying a server that failed to come up.")
 
-Without this a server that dies on startup is respawned by every idle
-tick -- one node process per keystroke -- because `ecoin-copilot--conn'
-no longer blocks on the handshake and so no longer throttles itself.")
+(defconst ecoin-copilot--signed-out "NotSignedIn"
+  "Sign-in status of a user who has to run `ecoin-login'.")
 
 (defvar ecoin-copilot--status nil "Last status the server reported, as a plist.")
 (defvar ecoin-copilot--status-message nil
@@ -90,42 +91,55 @@ no longer blocks on the handshake and so no longer throttles itself.")
 
 ;;;; Server connection
 
+(defun ecoin-copilot--signed-out-p ()
+  "Non-nil if the last status says nobody is signed in."
+  (equal (plist-get (plist-get ecoin-copilot--status :result) :status)
+         ecoin-copilot--signed-out))
+
 (defun ecoin-copilot--note-status (status)
-  "Record STATUS and report it once when it is an error.
-STATUS is a plist with `:kind', usually a `:message', and -- when it came
-from `didChangeStatus/v2' -- a `:result' holding the sign-in state."
+  "Record the plist STATUS, and report it once when it is an error."
   (setq ecoin-copilot--status status)
   (let ((msg (plist-get status :message)))
     (cond
      ((not (equal (plist-get status :kind) "Error"))
       (setq ecoin-copilot--status-message nil))
-     ;; The server announces one condition through both `didChangeStatus' and
-     ;; `didChangeStatus/v2', so show any given message only once.
+     ;; One condition arrives in both status notifications.
      ((equal msg ecoin-copilot--status-message))
      (t
       (setq ecoin-copilot--status-message msg)
-      (message "ecoin: %s%s" msg
-               (if (equal (plist-get (plist-get status :result) :status)
-                          "NotSignedIn")
-                   "  Run M-x ecoin-login"
-                 ""))))))
+      (ecoin--message "%s%s" msg
+                      (if (ecoin-copilot--signed-out-p) "  Run M-x ecoin-login" "")))))
+  (force-mode-line-update t))
+
+(defun ecoin-copilot--note-sign-in ()
+  "Forget a signed-out status."
+  (when (ecoin-copilot--signed-out-p)
+    (setq ecoin-copilot--status nil
+          ecoin-copilot--status-message nil)
+    (force-mode-line-update t)))
+
+(defun ecoin-copilot--record-failure (text)
+  "Remember TEXT as why the server is not running; announce it once."
+  (unless (equal text ecoin-copilot--failure)
+    (setq ecoin-copilot--failure text)
+    (ecoin--message "%s" text)
+    (force-mode-line-update t)))
 
 (defun ecoin-copilot--handle-notification (_conn method params)
   (pcase method
     ('window/logMessage
      (when ecoin-log-content
        (ecoin--log "%s" (plist-get params :message))))
-    ;; Both shapes describe the same condition and both are sent.  v2 is the
-    ;; detailed one -- split by category, and its `auth' entry carries the
-    ;; sign-in result -- so it wins, and the flat form is kept only for
-    ;; servers old enough not to send v2 at all.
+    ;; v2 carries the sign-in result, so it wins over the flat form.
     ('didChangeStatus/v2
      (setq ecoin-copilot--status-v2 t)
      (when-let* ((auth (seq-find (lambda (s) (equal (plist-get s :category) "auth"))
                                  (append (plist-get params :statuses) nil))))
        (ecoin-copilot--note-status auth)))
     ('didChangeStatus
-     (unless ecoin-copilot--status-v2 (ecoin-copilot--note-status params)))))
+     (cond ((not ecoin-copilot--status-v2) (ecoin-copilot--note-status params))
+           ;; v2 may drop its `auth' entry once signed in.
+           ((equal (plist-get params :kind) "Normal") (ecoin-copilot--note-sign-in))))))
 
 (defun ecoin-copilot--handle-request (_conn method params)
   (pcase method
@@ -137,7 +151,7 @@ from `didChangeStatus/v2' -- a `:result' holding the sign-in state."
            (let ((choice (completing-read (concat msg " ") titles nil t)))
              (cl-find choice actions :test #'equal
                       :key (lambda (a) (plist-get a :title))))
-         (message "ecoin: %s" msg)
+         (ecoin--message "%s" msg)
          nil)))
     ('window/showDocument
      (browse-url (plist-get params :uri))
@@ -146,42 +160,56 @@ from `didChangeStatus/v2' -- a `:result' holding the sign-in state."
      (make-vector (length (plist-get params :items)) nil))
     (_ (jsonrpc-error "Method not supported: %s" method))))
 
-(defun ecoin-copilot--on-shutdown (_conn)
-  (setq ecoin-copilot--connection nil
-        ecoin-copilot--ready nil
-        ecoin-copilot--status nil
-        ecoin-copilot--status-message nil
-        ecoin-copilot--status-v2 nil
-        ecoin-copilot--workspace-folders nil)
-  (dolist (buf (buffer-list))
-    (with-current-buffer buf
-      (setq ecoin-copilot--opened nil))))
+(defun ecoin-copilot--on-shutdown (conn)
+  "Reset the per-server state if CONN is the current connection, or nil."
+  (when (or (null conn) (eq conn ecoin-copilot--connection))
+    (setq ecoin-copilot--connection nil
+          ecoin-copilot--ready nil
+          ecoin-copilot--status nil
+          ecoin-copilot--status-message nil
+          ecoin-copilot--status-v2 nil
+          ecoin-copilot--workspace-folders nil)
+    (dolist (buf (buffer-list))
+      (with-current-buffer buf
+        (setq ecoin-copilot--opened nil)))
+    (force-mode-line-update t)))
+
+(defun ecoin-copilot--drop ()
+  "Forget the current connection, then shut it down."
+  (let ((conn ecoin-copilot--connection))
+    ;; Forgotten first, so that its pending handlers see it as stale.
+    (ecoin-copilot--on-shutdown nil)
+    (when conn (jsonrpc-shutdown conn))))
+
+(defun ecoin-copilot--fail (conn text)
+  "Record TEXT and drop CONN, if it is still the current connection."
+  (when (eq conn ecoin-copilot--connection)
+    (ecoin-copilot--record-failure text)
+    (ecoin-copilot--drop)))
 
 (defun ecoin-copilot--purge-stale-cache ()
-  "Delete `ecoin-copilot-purge-path-before-connect' if it exists and holds no files."
+  "Delete `ecoin-copilot-purge-path-before-connect' unless it holds files."
   (when-let* ((path ecoin-copilot-purge-path-before-connect)
               ((file-exists-p path)))
-    ;; A symlink is unlinked rather than followed: the goal is only that the
-    ;; path stop existing, and `delete-directory' on a link to a directory
-    ;; would empty the target, which may live outside the config directory.
+    ;; Unlinking, not following, a symlink: its target may be real data.
     (if (or (file-symlink-p path) (not (file-directory-p path)))
         (delete-file path)
       (unless (directory-files-recursively path "")
         (delete-directory path t)))))
 
-(defun ecoin-copilot--connect ()
-  "Start the server and begin the LSP handshake.  Return the connection.
+(defun ecoin-copilot--events-buffer-args ()
+  "Initargs that turn off the jsonrpc events buffer, which would keep buffer text."
+  (if (slot-exists-p 'jsonrpc-process-connection '-events-buffer-config)
+      (list :events-buffer-config '(:size 0 :format full))
+    (list :events-buffer-scrollback-size 0)))
 
-The handshake is asynchronous deliberately.  It used to be a blocking
-`jsonrpc-request', and `ecoin-copilot--conn' is reached from the idle timer that
-fires while you type, so a slow or wedged server froze Emacs for the
-whole 30-second timeout on the first keystroke.  Until `ecoin-copilot--ready'
-flips, `ecoin-copilot--conn' reports no connection and callers stay quiet."
-  (unless (executable-find (car ecoin-copilot-server-command))
-    (error "ecoin: `%s' not found; install with: npm install -g @github/copilot-language-server"
-           (car ecoin-copilot-server-command)))
+(defun ecoin-copilot--start ()
+  "Start the server and begin the LSP handshake without waiting for it."
+  ;; Asynchronous, since this is reached from the idle timer while typing.
+  (ecoin-copilot--on-shutdown nil)
   (ecoin-copilot--purge-stale-cache)
-  (let ((conn (make-instance
+  (let ((conn (apply
+               #'make-instance
                'jsonrpc-process-connection
                :name "ecoin"
                :process (lambda ()
@@ -193,9 +221,9 @@ flips, `ecoin-copilot--conn' reports no connection and callers stay quiet."
                                         :stderr (get-buffer-create " *ecoin-stderr*")))
                :notification-dispatcher #'ecoin-copilot--handle-notification
                :request-dispatcher #'ecoin-copilot--handle-request
-               :on-shutdown #'ecoin-copilot--on-shutdown)))
-    (setq ecoin-copilot--connection conn
-          ecoin-copilot--ready nil)
+               :on-shutdown #'ecoin-copilot--on-shutdown
+               (ecoin-copilot--events-buffer-args))))
+    (setq ecoin-copilot--connection conn)
     (jsonrpc-async-request
      conn :initialize
      (list :processId (emacs-pid)
@@ -208,33 +236,51 @@ flips, `ecoin-copilot--conn' reports no connection and callers stay quiet."
            :workspaceFolders [])
      :success-fn
      (lambda (_res)
-       (jsonrpc-notify conn :initialized (make-hash-table))
-       (setq ecoin-copilot--ready t)
-       ;; The connection is made lazily on the first keystroke, so without
-       ;; this there is nothing at all to distinguish "still starting up"
-       ;; from "up, but with nothing to suggest here".  Sign-in trouble
-       ;; arrives separately, through `ecoin-copilot--note-status'.
-       (message "ecoin: server ready"))
-     ;; No `checkStatus' here.  The server volunteers the sign-in state
-     ;; through `didChangeStatus'/`didChangeStatus/v2' without being asked --
-     ;; verified against a server that was never sent one -- so asking as well
-     ;; only produced the same warning twice.
+       (when (eq conn ecoin-copilot--connection)
+         (jsonrpc-notify conn :initialized (make-hash-table))
+         (setq ecoin-copilot--ready t
+               ecoin-copilot--failure nil)
+         (force-mode-line-update t)
+         (ecoin--message "server ready")))
+     ;; Also called when the server dies before it is ready.
      :error-fn
-     (lambda (e) (message "ecoin: initialize failed: %s" (plist-get e :message)))
+     (lambda (e)
+       (ecoin-copilot--fail conn (format "server did not start: %s" (plist-get e :message))))
      :timeout-fn
-     (lambda () (message "ecoin: server did not answer initialize within 30s"))
-     :timeout 30)
-    conn))
+     (lambda () (ecoin-copilot--fail conn "server did not answer initialize within 30s"))
+     :timeout 30)))
+
+(defun ecoin-copilot--installed-p ()
+  (executable-find (car ecoin-copilot-server-command)))
+
+(defun ecoin-copilot--connect ()
+  "Start the server; record a failure instead of signalling."
+  (if (not (ecoin-copilot--installed-p))
+      (ecoin-copilot--record-failure
+       (format "`%s' not found; install with: npm install -g @github/copilot-language-server"
+               (car ecoin-copilot-server-command)))
+    (condition-case err
+        (ecoin-copilot--start)
+      (error
+       (ecoin-copilot--record-failure
+        (format "server did not start: %s" (ecoin--error-text err)))
+       (ecoin-copilot--drop)))))
+
+(defun ecoin-copilot--live-p ()
+  (and ecoin-copilot--connection (jsonrpc-running-p ecoin-copilot--connection)))
+
+(defun ecoin-copilot--backing-off-p ()
+  (and ecoin-copilot--last-connect-attempt
+       (<= (- (float-time) ecoin-copilot--last-connect-attempt)
+           ecoin-copilot--connect-backoff)))
 
 (defun ecoin-copilot--conn ()
   "Return a ready connection, or nil if one is not usable yet.
 Starts the server when it is not running.  Never blocks, so it is safe
 to reach from `post-command-hook' and the idle timer."
-  (if (and ecoin-copilot--connection (jsonrpc-running-p ecoin-copilot--connection))
+  (if (ecoin-copilot--live-p)
       (and ecoin-copilot--ready ecoin-copilot--connection)
-    (when (or (null ecoin-copilot--last-connect-attempt)
-              (> (- (float-time) ecoin-copilot--last-connect-attempt)
-                 ecoin-copilot--connect-backoff))
+    (unless (ecoin-copilot--backing-off-p)
       (setq ecoin-copilot--last-connect-attempt (float-time))
       (ecoin-copilot--connect))
     nil))
@@ -242,16 +288,16 @@ to reach from `post-command-hook' and the idle timer."
 (defun ecoin-copilot--conn-sync ()
   "Return a ready connection, waiting for the handshake to finish.
 Blocks for up to 30 seconds, so only interactive commands may call this."
-  ;; An explicit command is worth a connection attempt right now, so clear
-  ;; the backoff rather than making the user wait it out.
-  (unless (and ecoin-copilot--connection (jsonrpc-running-p ecoin-copilot--connection))
+  ;; An explicit command does not wait out the backoff.
+  (unless (ecoin-copilot--live-p)
     (setq ecoin-copilot--last-connect-attempt nil))
   (or (ecoin-copilot--conn)
       (let ((deadline (+ (float-time) 30)))
         (while (and (not ecoin-copilot--ready) ecoin-copilot--connection (< (float-time) deadline))
           (accept-process-output nil 0.05))
         (unless (and ecoin-copilot--ready ecoin-copilot--connection)
-          (error "ecoin: server did not finish initializing"))
+          (user-error "%s" (or (and (not ecoin-copilot--connection) ecoin-copilot--failure)
+                               "server did not finish initializing")))
         ecoin-copilot--connection)))
 
 (defun ecoin-copilot--notify (method params)
@@ -392,11 +438,7 @@ no longer extend the buffer are dropped."
 
 (cl-defmethod ecoin-backend-request ((_backend (eql 'copilot)) request callback)
   "Ask the server for suggestions for REQUEST at point in the current buffer.
-CALLBACK receives the converted items.
-
-Does nothing while the handshake is still in flight -- `ecoin-copilot--sync'
-must not run then, since it would mark the buffer opened without a `didOpen'
-ever reaching the server.  The next keystroke retries."
+CALLBACK receives the converted items, or nil and a reason."
   (if-let* ((conn (ecoin-copilot--conn)))
       (let ((buf (ecoin-request-buffer request))
             (pos (ecoin-request-point request))
@@ -425,9 +467,25 @@ ever reaching the server.  The next keystroke retries."
              (ecoin--log "completion error: %s" (plist-get err :message))))
          :timeout-fn #'ignore
          :timeout 20))
-    (when (eq (ecoin-request-trigger request) 'manual)
-      (message "ecoin: still connecting to the server; try again in a moment"))
+    (funcall callback nil (or ecoin-copilot--failure
+                              "still connecting to the Copilot server; try again in a moment"))
     nil))
+
+(cl-defmethod ecoin-backend-unavailable-reason ((_backend (eql 'copilot)))
+  "Why Copilot cannot serve requests, or nil."
+  (cond ((not (or (ecoin-copilot--live-p) (ecoin-copilot--installed-p))) "not installed")
+        ((ecoin-copilot--signed-out-p) "not signed in")
+        (ecoin-copilot--failure "server failed to start")))
+
+(cl-defmethod ecoin-backend-available-p ((_backend (eql 'copilot)))
+  "Nil while Copilot is missing, signed out, or backing off after a failure."
+  (not (or (ecoin-copilot--signed-out-p)
+           (not (or (ecoin-copilot--live-p) (ecoin-copilot--installed-p)))
+           (and ecoin-copilot--failure (ecoin-copilot--backing-off-p)))))
+
+(cl-defmethod ecoin-backend-mode-line ((_backend (eql 'copilot)))
+  "Mark a failed or signed-out server.  No I/O, since redisplay calls this."
+  (and (or ecoin-copilot--failure (ecoin-copilot--signed-out-p)) "[!]"))
 
 (cl-defmethod ecoin-backend-disable-buffer ((_backend (eql 'copilot)))
   "Tell the server the current buffer is closed."
@@ -458,26 +516,44 @@ PARTIAL is non-nil when only part of the ghost text was taken."
 
 (cl-defmethod ecoin-backend-status ((_backend (eql 'copilot)))
   "Return the sign-in status and last server status message."
-  (let ((res (jsonrpc-request (ecoin-copilot--conn-sync) :checkStatus (make-hash-table)
-                              :timeout 30)))
-    (format "%s%s%s"
-            (plist-get res :status)
+  (let* ((res (jsonrpc-request (ecoin-copilot--conn-sync) :checkStatus (make-hash-table)
+                               :timeout 30))
+         (status (plist-get res :status)))
+    (format "%s%s%s%s"
+            status
             (if-let* ((u (plist-get res :user))) (format " (%s)" u) "")
             (if-let* ((m (plist-get ecoin-copilot--status :message)))
                 (if (string-empty-p m) "" (format " — %s" m))
-              ""))))
+              "")
+            (if (equal status ecoin-copilot--signed-out) "; run M-x ecoin-login" ""))))
 
 (cl-defmethod ecoin-backend-restart ((_backend (eql 'copilot)))
   "Kill the server process; it restarts on the next request."
-  (when ecoin-copilot--connection (jsonrpc-shutdown ecoin-copilot--connection))
-  (ecoin-copilot--on-shutdown nil)
-  ;; Cleared here and not in `ecoin-copilot--on-shutdown', which also runs when
-  ;; the server dies by itself -- resetting the backoff there would bring back
-  ;; the respawn-per-keystroke loop it exists to prevent.
-  (setq ecoin-copilot--last-connect-attempt nil)
-  (message "ecoin: server stopped"))
+  ;; Reset here only: after a crash the backoff has to hold.
+  (setq ecoin-copilot--failure nil
+        ecoin-copilot--last-connect-attempt nil)
+  (ecoin-copilot--drop)
+  (ecoin--message "server stopped"))
 
 ;;;; Account commands
+
+(defconst ecoin-copilot--login-buffer "*ecoin-login*")
+
+(defun ecoin-copilot--show-code (code uri)
+  "Display the sign-in CODE and the URI where it has to be entered."
+  (with-current-buffer (get-buffer-create ecoin-copilot--login-buffer)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (format "Code: %s\nURL:  %s\n\nThe code is in the kill ring.\n" code uri)))
+    (special-mode)
+    (goto-char (point-min))
+    (display-buffer (current-buffer))))
+
+(defun ecoin-copilot--close-code ()
+  "Remove the sign-in buffer and its window."
+  (when-let* ((buf (get-buffer ecoin-copilot--login-buffer)))
+    (quit-windows-on buf t)
+    (when (buffer-live-p buf) (kill-buffer buf))))
 
 ;;;###autoload
 (defun ecoin-login ()
@@ -486,22 +562,33 @@ PARTIAL is non-nil when only part of the ghost text was taken."
   (let* ((conn (ecoin-copilot--conn-sync))
          (res (jsonrpc-request conn :signInInitiate (make-hash-table) :timeout 30)))
     (if (equal (plist-get res :status) "AlreadySignedIn")
-        (message "ecoin: already signed in as %s" (plist-get res :user))
+        (progn
+          (ecoin-copilot--note-sign-in)
+          (ecoin--message "already signed in as %s" (plist-get res :user)))
       (let ((code (plist-get res :userCode))
             (uri (plist-get res :verificationUri)))
         (kill-new code)
-        (browse-url uri)
-        (message "ecoin: enter code %s at %s (copied to kill ring)" code uri)
+        (ecoin-copilot--show-code code uri)
+        (condition-case nil
+            (browse-url uri)
+          (error (ecoin--message "no browser could be opened; open %s by hand" uri)))
         (jsonrpc-async-request
          conn
          (if (plist-get res :command) :workspace/executeCommand :signInConfirm)
          (if-let* ((cmd (plist-get res :command)))
              (list :command (plist-get cmd :command) :arguments (plist-get cmd :arguments))
            (list :userCode code))
-         :success-fn (lambda (r) (message "ecoin: signed in as %s (%s)"
-                                          (plist-get r :user) (plist-get r :status)))
-         :error-fn (lambda (e) (message "ecoin: sign-in failed: %s" (plist-get e :message)))
-         :timeout-fn (lambda () (message "ecoin: sign-in timed out"))
+         :success-fn (lambda (r)
+                       (ecoin-copilot--close-code)
+                       (ecoin-copilot--note-sign-in)
+                       (ecoin--message "signed in as %s (%s)"
+                                       (plist-get r :user) (plist-get r :status)))
+         :error-fn (lambda (e)
+                     (ecoin-copilot--close-code)
+                     (ecoin--message "sign-in failed: %s" (plist-get e :message)))
+         :timeout-fn (lambda ()
+                       (ecoin-copilot--close-code)
+                       (ecoin--message "sign-in timed out"))
          :timeout 600)))))
 
 ;;;###autoload
@@ -509,7 +596,7 @@ PARTIAL is non-nil when only part of the ghost text was taken."
   "Sign out of GitHub Copilot."
   (interactive)
   (jsonrpc-request (ecoin-copilot--conn-sync) :signOut (make-hash-table) :timeout 30)
-  (message "ecoin: signed out"))
+  (ecoin--message "signed out"))
 
 (provide 'ecoin-copilot)
 ;;; ecoin-copilot.el ends here
