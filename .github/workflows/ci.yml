@@ -13,6 +13,7 @@ jobs:
   test:
     name: Emacs ${{ matrix.emacs-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -35,10 +36,14 @@ jobs:
         run: emacs --version
 
       - name: Byte-compile, warnings fatal
+        # One Emacs per file, so a feature loaded by one cannot hide a
+        # missing `require' in another.
         run: |
-          emacs -Q --batch -L . \
-                --eval '(setq byte-compile-error-on-warn t)' \
-                -f batch-byte-compile ecoin.el ecoin-copilot.el ecoin-llama.el
+          for f in ecoin.el ecoin-copilot.el ecoin-llama.el; do
+            emacs -Q --batch -L . \
+                  --eval '(setq byte-compile-error-on-warn t)' \
+                  -f batch-byte-compile "$f" || exit 1
+          done
 
       - name: Byte-compile the tests, warnings fatal
         run: |
@@ -49,8 +54,7 @@ jobs:
 
       - name: Test the byte-compiled package
         # This is what users actually load, and `-L .` prefers the .elc.
-        # One Emacs per test file, so a feature loaded by one cannot hide a
-        # missing `require' in another.
+        # One Emacs per test file, for the same reason.
         run: |
           test -f ecoin.elc -a -f ecoin-copilot.elc -a -f ecoin-llama.elc
           for f in test/*-test.el; do
