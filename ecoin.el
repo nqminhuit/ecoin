@@ -135,14 +135,21 @@ If any returns non-nil the buffer is excluded, like a match of
 
 ;;;; Keymap (active only while ghost text is visible)
 
+(defvar-local ecoin--items nil "Vector of `ecoin-item' from the last reply.")
+
+(defun ecoin--if-alternatives (command)
+  "Menu item filter: COMMAND if there are several suggestions, else nil."
+  (and (> (length ecoin--items) 1) command))
+
 (defvar ecoin-completion-map
   (let ((m (make-sparse-keymap)))
     (define-key m (kbd "TAB") #'ecoin-accept)
     (define-key m (kbd "<tab>") #'ecoin-accept)
     (define-key m (kbd "C-TAB") #'ecoin-accept-word)
     (define-key m (kbd "C-<tab>") #'ecoin-accept-word)
-    (define-key m (kbd "M-n") #'ecoin-next)
-    (define-key m (kbd "M-p") #'ecoin-previous)
+    ;; Unbound with a single suggestion, so the major mode's keys work.
+    (define-key m (kbd "M-n") '(menu-item "" ecoin-next :filter ecoin--if-alternatives))
+    (define-key m (kbd "M-p") '(menu-item "" ecoin-previous :filter ecoin--if-alternatives))
     m)
   "Keys that work while a suggestion is displayed.")
 
@@ -249,7 +256,6 @@ Call it at most once, and always for a `manual' request not cancelled or stale."
 (defvar-local ecoin--keymap-overlay nil "Overlay at point carrying `ecoin-completion-map'.")
 (defvar-local ecoin--last-point nil "Point seen by the previous post-command run.")
 (defvar-local ecoin--pending nil "(BACKEND . HANDLE) of the request in flight.")
-(defvar-local ecoin--items nil "Vector of `ecoin-item' from the last reply.")
 (defvar-local ecoin--index 0)
 (defvar-local ecoin--served-by nil
   "Backends that have served this buffer, so each can be told when it closes.")
@@ -668,8 +674,8 @@ REASON says why there are none; only a `manual' request reports the outcome."
     (ecoin--display item)
     ;; Cycling with M-n keeps one session: it ends with an accept or a dismiss.
     (unless ecoin--stat-session
-      (setq ecoin--stat-session (cons (ecoin-item-backend item) nil)))
-    (ecoin--stat 'shown (ecoin-item-backend item))
+      (setq ecoin--stat-session (cons (ecoin-item-backend item) nil))
+      (ecoin--stat 'shown (ecoin-item-backend item)))
     (ecoin--hook #'ecoin-backend-shown (ecoin-item-backend item) item)))
 
 ;;;; Overlay
@@ -695,6 +701,7 @@ REASON says why there are none; only a `manual' request reports the outcome."
     (overlay-put ov 'ecoin-start p)
     (overlay-put ov 'ecoin-end (copy-marker end))
     (overlay-put ov 'ecoin-item item)
+    (overlay-put ov 'ecoin-size (buffer-size))
     ;; Accepting replaces [p, end], so the ghost must not show that text.
     ;; Redisplay drops an after-string right before invisible text, so the
     ;; ghost then rides on the invisible overlay as its before-string.
@@ -746,19 +753,47 @@ REASON says why there are none; only a `manual' request reports the outcome."
           (ecoin-item-end rest) end)
     rest))
 
+(defun ecoin--consume (item consumed grown)
+  "Cut CONSUMED off the alternatives it starts, and return what is left of ITEM.
+GROWN is how many chars the buffer grew before the items' ends."
+  (let* ((n (length consumed))
+         (cut (lambda (alternative)
+                (let ((end (ecoin-item-end alternative)))
+                  (ecoin--remainder alternative n (and end (+ end grown))))))
+         (rest (funcall cut item))
+         (kept (cl-loop for other across (or ecoin--items [])
+                        if (eq other item) collect rest
+                        else if (and (> (length (ecoin-item-text other)) n)
+                                     (string-prefix-p consumed (ecoin-item-text other)))
+                        collect (funcall cut other))))
+    (unless (memq rest kept)
+      (setq kept (list rest)))
+    (setq ecoin--items (vconcat kept)
+          ecoin--index (cl-position rest kept))
+    rest))
+
+(defun ecoin--typing-p ()
+  "Non-nil if the running command may be typing the ghost's next char."
+  (and (ecoin--visible-p)
+       (or (eq this-command 'self-insert-command)
+           ;; `org-self-insert-command', `c-electric-paren' and the like.
+           (and (characterp last-command-event)
+                (eq last-command-event (aref (ecoin--overlay-ghost) 0))))))
+
 (defun ecoin--typed-into-ghost ()
-  "Follow a self-insert that typed the ghost's next char.  Return t if it did.
+  "Follow a command that typed the ghost's next char.  Return t if it did.
 Typing the last char accepts the item."
-  (when (and (ecoin--visible-p)
-             (eq this-command 'self-insert-command)
+  (when (and (ecoin--typing-p)
              (= (point) (1+ (overlay-get ecoin--overlay 'ecoin-start))))
     (let* ((ov ecoin--overlay)
            (item (overlay-get ov 'ecoin-item))
            (ghost (ecoin-item-text item))
-           (end (marker-position (overlay-get ov 'ecoin-end))))
-      (when (eq (char-before) (aref ghost 0))
+           (end (marker-position (overlay-get ov 'ecoin-end)))
+           (grown (- (buffer-size) (overlay-get ov 'ecoin-size))))
+      ;; More than one char, e.g. an auto-paired closer, is not the ghost's.
+      (when (and (<= grown 1) (eq (char-before) (aref ghost 0)))
         (if (> (length ghost) 1)
-            (ecoin--display (ecoin--remainder item 1 end))
+            (ecoin--display (ecoin--consume item (substring ghost 0 1) grown))
           (ecoin--delete-overlay)
           (ecoin--stat-accepted 'typed)
           (ecoin--stat-end-session nil)
@@ -772,7 +807,9 @@ Typing the last char accepts the item."
 (defun ecoin--accept (transform &optional kind)
   "Insert TRANSFORM applied to the ghost text (nil means all of it).
 KIND is `full', `word' or `line', for the statistics."
-  (unless (ecoin--visible-p) (user-error "No suggestion to accept"))
+  (barf-if-buffer-read-only)
+  (unless (and (ecoin--visible-p) (= (point) (overlay-start ecoin--overlay)))
+    (user-error "No suggestion to accept"))
   (let* ((ov ecoin--overlay)
          (item (overlay-get ov 'ecoin-item))
          (ghost (ecoin-item-text item))
@@ -786,7 +823,7 @@ KIND is `full', `word' or `line', for the statistics."
         (progn
           (insert text)
           (ecoin--hook #'ecoin-backend-accepted (ecoin-item-backend item) item text t)
-          (ecoin--display (ecoin--remainder item (length text) (+ end (length text)))))
+          (ecoin--display (ecoin--consume item text (length text))))
       (delete-region (point) (max (point) end))
       (insert text)
       (ecoin--hook #'ecoin-backend-accepted (ecoin-item-backend item) item text nil)
@@ -816,23 +853,30 @@ KIND is `full', `word' or `line', for the statistics."
    'line))
 
 (defun ecoin-dismiss ()
-  "Hide the suggestion."
+  "Hide the suggestion and drop the request in flight."
   (interactive)
-  (ecoin--clear-overlay))
+  (ecoin--hide)
+  (cl-incf ecoin--request-counter))
+
+(defun ecoin--cycle (step)
+  "Show the alternative STEP places away, and say which one it is."
+  (when (ecoin--visible-p)
+    (let ((count (length ecoin--items)))
+      (if (< count 2)
+          (ecoin--message "no other suggestion")
+        (setq ecoin--index (mod (+ ecoin--index step) count))
+        (ecoin--show-item)
+        (ecoin--message "suggestion %d/%d" (1+ ecoin--index) count)))))
 
 (defun ecoin-next ()
   "Show the next alternative suggestion."
   (interactive)
-  (when (ecoin--visible-p)
-    (setq ecoin--index (mod (1+ ecoin--index) (length ecoin--items)))
-    (ecoin--show-item)))
+  (ecoin--cycle 1))
 
 (defun ecoin-previous ()
   "Show the previous alternative suggestion."
   (interactive)
-  (when (ecoin--visible-p)
-    (setq ecoin--index (mod (1- ecoin--index) (length ecoin--items)))
-    (ecoin--show-item)))
+  (ecoin--cycle -1))
 
 ;;;###autoload
 (defun ecoin-complete ()
@@ -850,6 +894,9 @@ KIND is `full', `word' or `line', for the statistics."
 (defconst ecoin--prefix-commands
   '(universal-argument digit-argument negative-argument universal-argument-more)
   "Commands that build a prefix argument and must not dismiss the ghost.")
+
+(defconst ecoin--cancel-commands '(keyboard-quit keyboard-escape-quit ecoin-dismiss)
+  "Commands that also drop a request in flight.")
 
 (defun ecoin--keeps-ghost-p ()
   "Non-nil if the running command is ecoin's own or builds a prefix argument."
@@ -870,8 +917,11 @@ KIND is `full', `word' or `line', for the statistics."
 (defun ecoin--pre-command ()
   "Hide the ghost before commands that read point's screen position.
 Motion computed with the ghost on screen lands in the wrong column."
-  (unless (or (ecoin--keeps-ghost-p) (eq this-command 'self-insert-command))
-    (ecoin--clear-overlay)))
+  (cond ((or (memq this-command ecoin--cancel-commands)
+             (memq this-original-command ecoin--cancel-commands))
+         (ecoin-dismiss))
+        ((not (or (ecoin--keeps-ghost-p) (ecoin--typing-p)))
+         (ecoin--clear-overlay))))
 
 (defun ecoin--post-command ()
   (ecoin--cancel-timer)
