@@ -137,7 +137,8 @@ Manual requests ignore it."
   :type 'integer)
 
 (defcustom ecoin-llama-cache-size 250
-  "Number of contexts whose raw completions are kept, least recently used out."
+  "Number of contexts whose raw completions are kept, least recently used out.
+A context is the text around one line, with the last few states of it."
   :type 'integer)
 
 (defcustom ecoin-llama-prefetch t
@@ -2184,10 +2185,10 @@ An automatic request is answered from the cache when it can be, at once."
     (append
      (when (> total 0)
        (list (cons "cache"
-                   (format "%d exact, %d typed-through, %d misses = %d%% hit"
+                   (format "%d exact, %d typed-through, %d misses = %d%% hit, since reset"
                            exact typed miss (round (* 100.0 (+ exact typed)) total)))))
      (list (cons "background"
-                 (format "%d prefetches, %d warm-ups"
+                 (format "%d prefetches, %d warm-ups, since reset"
                          (funcall count 'prefetch) (funcall count 'warmup))))
      (cl-loop for key in ecoin-llama--stat-timing-keys
               for values = (sort (delq nil (mapcar (lambda (tm) (plist-get tm key))
