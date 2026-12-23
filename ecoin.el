@@ -680,6 +680,33 @@ REASON says why there are none; only a `manual' request reports the outcome."
 
 ;;;; Overlay
 
+(defun ecoin--rows-left ()
+  "Screen rows from point's row to the window's bottom, or nil if unknown."
+  (and (eq (window-buffer) (current-buffer))
+       (when-let* ((position (posn-at-point))
+                   (row (cdr (posn-actual-col-row position))))
+         (max 1 (- (window-body-height) row)))))
+
+(defun ecoin--ghost-string (ghost)
+  "The string that displays GHOST at point, cut to the lines the window shows."
+  (let* ((lines (split-string ghost "\n"))
+         (rows (and (cdr lines) (ecoin--rows-left)))
+         (text (if (and rows (> (length lines) rows))
+                   (format "%s (+%d lines)"
+                           (string-join (seq-take lines rows) "\n")
+                           (- (length lines) rows))
+                 ghost))
+         ;; `cursor' does not work on a newline, so a leading one gets a
+         ;; visible space in front of it to carry the property.
+         (str (propertize (if (string-prefix-p "\n" text) (concat " " text) text)
+                          'face 'ecoin-face)))
+    ;; The ghost covers the highlighted line's end, so it takes the highlight.
+    (when (or (bound-and-true-p hl-line-mode) (bound-and-true-p global-hl-line-mode))
+      (let ((newline (string-search "\n" str)))
+        (add-face-text-property 0 (if newline (1+ newline) (length str))
+                                'hl-line t str)))
+    str))
+
 (defun ecoin--display (item)
   "Show the text of ITEM as ghost text at point."
   (ecoin--delete-overlay)
@@ -687,11 +714,7 @@ REASON says why there are none; only a `manual' request reports the outcome."
          (end (min (max (or (ecoin-item-end item) p) p) (point-max)))
          ;; Replacing up to the line end reads like the end of the line.
          (eol (or (eolp) (and (> end p) (= end (line-end-position)))))
-         (ghost (ecoin-item-text item))
-         ;; `cursor' does not work on a newline, so a leading one gets a
-         ;; visible space in front of it to carry the property.
-         (str (propertize (if (string-prefix-p "\n" ghost) (concat " " ghost) ghost)
-                          'face 'ecoin-face))
+         (str (ecoin--ghost-string (ecoin-item-text item)))
          (ov (make-overlay p p nil t t))
          (kov (make-overlay p (min (1+ p) (point-max)) nil nil t)))
     ;; Non-integer `cursor' is ignored when point is visible, i.e. mid-line.
