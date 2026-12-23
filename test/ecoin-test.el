@@ -1597,5 +1597,24 @@
       (ecoin-restart)
       (should (equal '(ecoin-test-primary) ecoin-test--restarts)))))
 
+(defvar hl-line-mode)
+
+(ert-deftest ecoin-test-highlighted-line-continues-over-the-ghost ()
+  (ecoin-test--with-buffer "x"
+    (let ((hl-line-mode t))
+      (ecoin-test--show "" "a\nb"))
+    (let ((ghost (ecoin-test--ghost-string)))
+      (should (equal '(ecoin-face hl-line) (get-text-property 1 'face ghost)))
+      (should (eq 'ecoin-face (get-text-property 2 'face ghost))))))
+
+(ert-deftest ecoin-test-log-drops-its-older-half-when-full ()
+  (when (get-buffer "*ecoin-log*") (kill-buffer "*ecoin-log*"))
+  (let ((ecoin--log-max-chars 400))
+    (dotimes (i 100) (ecoin--log "line %d" i)))
+  (with-current-buffer "*ecoin-log*"
+    (should (<= (buffer-size) 400))
+    (should (string-match-p "\\`\\[[0-9:]+\\] line [0-9]+\n" (buffer-string)))
+    (should (string-suffix-p "line 99\n" (buffer-string)))))
+
 (provide 'ecoin-test)
 ;;; ecoin-test.el ends here
