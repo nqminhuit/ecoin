@@ -147,7 +147,8 @@ The answer only fills the cache."
 
 (defcustom ecoin-llama-prefetch-t-max-predict-ms 500
   "Generation time budget of a speculative prefetch request.
-Lower than for a user request because a prefetch holds the single flight."
+Larger than for a user request, as nobody waits for the answer yet; the
+prefetch holds the single flight meanwhile."
   :type 'integer)
 
 (defcustom ecoin-llama-activity-window 30
@@ -236,10 +237,16 @@ Lower than for a user request because a prefetch holds the single flight."
   sent                                  ; `float-time' of the send
   waited)                               ; queued behind another request
 
+(defun ecoin-llama--drop-queued ()
+  "Forget the queued job, if any."
+  (when ecoin-llama--queued
+    (setf (ecoin-llama--job-done ecoin-llama--queued) t)
+    (setq ecoin-llama--queued nil)))
+
 (defun ecoin-llama--reset-server ()
   "Forget what belongs to the server: requests, state, errors and cached answers."
   (when ecoin-llama--inflight (ecoin-llama--abort ecoin-llama--inflight))
-  (when ecoin-llama--queued (setf (ecoin-llama--job-done ecoin-llama--queued) t))
+  (ecoin-llama--drop-queued)
   (when ecoin-llama--retry-timer (cancel-timer ecoin-llama--retry-timer))
   (when ecoin-llama--prefetch-timer (cancel-timer ecoin-llama--prefetch-timer))
   (ecoin-llama--cache-clear)
@@ -255,7 +262,6 @@ Lower than for a user request because a prefetch holds the single flight."
         ecoin-llama--last-key nil
         ecoin-llama--key-file-cache nil
         ecoin-llama--inflight nil
-        ecoin-llama--queued nil
         ecoin-llama--retry-timer nil
         ecoin-llama--prefetch-timer nil
         ecoin-llama--halvings 0
@@ -742,9 +748,7 @@ That is, the text typed since it was sent agrees with the ghost it assumed."
                 ((not (ecoin-llama--job-warmup cur))
                  (ecoin-llama--far-p cur job)))
       (ecoin-llama--abort cur)))
-  (when ecoin-llama--queued
-    (setf (ecoin-llama--job-done ecoin-llama--queued) t
-          ecoin-llama--queued nil))
+  (ecoin-llama--drop-queued)
   (if ecoin-llama--inflight
       (progn (setf (ecoin-llama--job-waited job) t)
              (setq ecoin-llama--queued job)
@@ -913,9 +917,8 @@ Return the reason, plain text."
     1))
 
 (defconst ecoin-llama--response-fields
-  ["content" "stop_type" "truncated" "tokens_cached" "timings/prompt_n"
-   "timings/prompt_ms" "timings/predicted_n" "timings/predicted_ms"
-   "timings/cache_n"]
+  ["content" "timings/prompt_n" "timings/prompt_ms" "timings/predicted_n"
+   "timings/predicted_ms" "timings/cache_n"]
   "Fields of the /infill answer that ecoin reads.")
 
 (defconst ecoin-llama--forbidden-fields '(:t_max_prompt_ms :n_cache_reuse :model)
@@ -1321,10 +1324,6 @@ while BEFORE+GHOST is balanced.  AFTER must hold nothing but closers."
                                 (concat before ghost after) c))))
                    chars))))
 
-(defun ecoin-llama--postprocess (content)
-  "Turn the raw server CONTENT into ghost text for point, or nil for none."
-  (car (ecoin-llama--postprocess-replace content)))
-
 (defun ecoin-llama--postprocess-replace (content)
   "Post-process CONTENT into (TEXT . REPLACE-EOL), or nil for no ghost.
 REPLACE-EOL is non-nil when TEXT carries the closers after point, which
@@ -1529,18 +1528,28 @@ Exact key first, then typed-through reuse."
 
 ;;;; Background requests
 
+(defun ecoin-llama--line-suffix-ok-p ()
+  "Non-nil if the text after point allows an automatic request."
+  (string-match-p ecoin-llama-line-suffix-regexp
+                  (buffer-substring-no-properties
+                   (point) (line-end-position))))
+
 (defun ecoin-llama--note-activity ()
   "Record a user trigger."
   (setq ecoin-llama--last-activity (float-time)))
+
+(defun ecoin-llama--active-p ()
+  "Non-nil if the user triggered within `ecoin-llama-activity-window' seconds."
+  (and ecoin-llama--last-activity
+       (< (- (float-time) ecoin-llama--last-activity)
+          ecoin-llama-activity-window)))
 
 (defun ecoin-llama--background-ok-p ()
   "Non-nil if a request nobody asked for may be sent now.
 The server must be ready, and the user must have triggered recently."
   (and (eq ecoin-llama--state 'ready)
        (not (ecoin-llama--in-backoff-p))
-       ecoin-llama--last-activity
-       (< (- (float-time) ecoin-llama--last-activity)
-          ecoin-llama-activity-window)))
+       (ecoin-llama--active-p)))
 
 (defun ecoin-llama--prefetch-fire (buffer ctx)
   "Send the prefetch for CTX if BUFFER still shows the ghost it was made for.
@@ -1583,9 +1592,7 @@ accepting all of it."
            (list rest))))
       (when (and ecoin-llama-prefetch
                  (ecoin-llama--background-ok-p)
-                 (string-match-p ecoin-llama-line-suffix-regexp
-                                 (buffer-substring-no-properties
-                                  (point) (line-end-position))))
+                 (ecoin-llama--line-suffix-ok-p))
         (let ((ctx (ecoin-llama--context-for (ecoin-llama--current-ring) ghost)))
           (unless (ecoin-llama--cache-has-p ctx)
             (when ecoin-llama--prefetch-timer
@@ -1627,7 +1634,7 @@ accepting all of it."
 
 (cl-defstruct (ecoin-llama--ring (:constructor ecoin-llama--make-ring))
   "Extra context of one project.  CHUNKS and QUEUE are oldest first.
-Each chunk is (:filename REL :file ABS :text STR :time T).  VERSION counts changes of
+Each chunk is (:filename REL :file ABS :text STR).  VERSION counts changes of
 CHUNKS; MEMO caches the serialized extra; FAR marks the last far pick."
   chunks queue (version 0) memo far)
 
@@ -1658,11 +1665,6 @@ against the other's set, which can exceed 1.  Two empty sets are equal."
         (maphash (lambda (token _) (when (gethash token large) (cl-incf common)))
                  small)
         (/ (* 2.0 common) (+ n0 n1))))))
-
-(defun ecoin-llama--similarity (text0 text1)
-  "Dice similarity of the tokens of TEXT0 and TEXT1."
-  (ecoin-llama--dice (ecoin-llama--token-set text0)
-                     (ecoin-llama--token-set text1)))
 
 (defun ecoin-llama--chunk-tokens (chunk)
   "The token set of CHUNK, computed once."
@@ -1847,7 +1849,7 @@ dropped."
                (string-match-p "[[:alnum:]_]" text)
                (ecoin-llama--enqueue
                 ring (list :filename (ecoin--json-safe name) :file buffer-file-name
-                           :text text :time (float-time))
+                           :text text)
                 evict))
       (ecoin--log "ring: picked %d lines; %d queued, %d in the ring"
                   (cl-count ?\n text)
@@ -2055,8 +2057,7 @@ also evicts from the queue."
 (defun ecoin-llama--ring-alive-p ()
   "Non-nil while the ring timer has work: a recent trigger, an ecoin buffer."
   (and (> ecoin-llama-ring-chunks 0)
-       ecoin-llama--last-activity
-       (< (- (float-time) ecoin-llama--last-activity) ecoin-llama-activity-window)
+       (ecoin-llama--active-p)
        (seq-some (lambda (b) (buffer-local-value 'ecoin-mode b)) (buffer-list))))
 
 (defun ecoin-llama--ring-stop ()
@@ -2119,12 +2120,6 @@ shows (its prefetch would be lost); never probes, to not wake the model."
     (ecoin--hook #'ecoin-llama--ring-promote)))
 
 ;;;; Backend methods
-
-(defun ecoin-llama--line-suffix-ok-p ()
-  "Non-nil if the text after point allows an automatic request."
-  (string-match-p ecoin-llama-line-suffix-regexp
-                  (buffer-substring-no-properties
-                   (point) (line-end-position))))
 
 (defun ecoin-llama--target-or-nil (manual)
   "Return the target; on a config error signal if MANUAL, else report once."
@@ -2223,15 +2218,13 @@ flight finishes the request anyway."
   (when (ecoin-llama--job-p job)
     (setf (ecoin-llama--job-callback job) nil)
     (when (eq job ecoin-llama--queued)
-      (setf (ecoin-llama--job-done job) t
-            ecoin-llama--queued nil))))
+      (ecoin-llama--drop-queued))))
 
 (cl-defmethod ecoin-backend-disable-buffer ((_backend (eql 'llama)))
   "Close the request in flight for the current buffer, if any."
-  (let ((queued ecoin-llama--queued))
-    (when (and queued (eq (ecoin-llama--job-buffer queued) (current-buffer)))
-      (setf (ecoin-llama--job-done queued) t)
-      (setq ecoin-llama--queued nil)))
+  (when (and ecoin-llama--queued
+             (eq (ecoin-llama--job-buffer ecoin-llama--queued) (current-buffer)))
+    (ecoin-llama--drop-queued))
   (let ((job ecoin-llama--inflight))
     (when (and job (eq (ecoin-llama--job-buffer job) (current-buffer)))
       (setf (ecoin-llama--job-callback job) nil)
