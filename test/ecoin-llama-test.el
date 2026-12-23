@@ -51,7 +51,13 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                 :head head :body body :raw raw))))))
 
 (defun ecoin-llama-test--reply-bytes (reply)
-  "The HTTP response bytes for the reply plist REPLY."
+  "The HTTP response bytes for the reply plist REPLY; :raw gives them verbatim."
+  (if-let* ((raw (plist-get reply :raw)))
+      (encode-coding-string raw 'utf-8)
+    (ecoin-llama-test--framed-bytes reply)))
+
+(defun ecoin-llama-test--framed-bytes (reply)
+  "A Content-Length response for the reply plist REPLY."
   (let* ((status (or (plist-get reply :status) 200))
          (body (plist-get reply :body))
          (payload (cond ((stringp body) (encode-coding-string body 'utf-8))
@@ -74,6 +80,18 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                    (delete-process client)))))
     (cond ((plist-get reply :hang) nil)
           ((plist-get reply :close) (delete-process client))
+          ((plist-get reply :split)
+           ;; The head and half the body now, the rest after a pause.
+           (let* ((bytes (ecoin-llama-test--reply-bytes reply))
+                  (head (+ 4 (string-search "\r\n\r\n" bytes)))
+                  (cut (+ head (/ (- (length bytes) head) 2))))
+             (process-put client 'answered t)
+             (process-send-string client (substring bytes 0 cut))
+             (run-at-time 0.05 nil
+                          (lambda ()
+                            (when (process-live-p client)
+                              (process-send-string client (substring bytes cut))
+                              (delete-process client))))))
           ((> delay 0) (run-at-time delay nil send))
           (t (funcall send)))))
 
@@ -173,6 +191,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
           (ecoin-llama-prefetch nil)
           (ecoin-llama-model nil)
           (ecoin-llama--last-model nil)
+          (ecoin-llama--last-url nil)
           (orig-http (symbol-function 'ecoin-llama--http)))
      (ecoin-llama--reset)
      (unwind-protect
@@ -444,7 +463,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
     (should (equal 128 (plist-get json :n_predict)))
     (should (equal 250 (plist-get json :t_max_predict_ms)))
     (should (eq t (plist-get json :cache_prompt)))
-    (should-not (plist-member json :stream_true))
+    (should (string-match-p "\"stream\":false" (ecoin-llama--encode-body body)))
     (should (null (plist-get json :stream)))
     (should (plist-member json :stream))
     (should (equal '("top_k" "top_p" "infill") (plist-get json :samplers)))
@@ -526,7 +545,8 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
                  (lambda () (null ecoin-llama--inflight))))
         ;; The repeated failure lengthens the backoff, without a second message.
         (should (> ecoin-llama--backoff first-backoff))
-        (should (= 1 (length (ecoin-llama-test--messages-matching
+        ;; One announcement from the backend, one report of the manual request.
+        (should (= 2 (length (ecoin-llama-test--messages-matching
                               "no FIM tokens"))))))))
 
 (ert-deftest ecoin-llama-test-401-unauthorized-clears-on-key-change ()
@@ -585,7 +605,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
             :body (:error (:message "Context size has been exceeded.")))))
     (ecoin-llama-test--in-buffer "foo("
       (dotimes (_ 2)
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (insert "x"))
       (should (eq 'ready ecoin-llama--state))
@@ -633,7 +653,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
         (if (equal (plist-get r :path) ecoin-llama--path-props)
             (list :body (plist-put (copy-sequence ecoin-llama-test--props)
                                    :is_sleeping t))
-          '(:body (:content "ghost"))))
+          '(:delay 0.3 :body (:content "ghost"))))
     (let ((ecoin-llama-wake-timeout 77))
       (ecoin-llama-test--in-buffer "foo("
         (ecoin--request 'auto)
@@ -776,7 +796,7 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
 
 (ert-deftest ecoin-llama-test-the-default-backend-is-llama ()
   (should (eq 'llama (default-value 'ecoin-backend)))
-  (should (eq 'ecoin-llama (alist-get 'llama ecoin--backend-features))))
+  (should (eq 'ecoin-llama (ecoin--backend-get 'llama :feature))))
 
 ;;;; Gating, single flight, cancellation
 
@@ -1026,14 +1046,14 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
 
 ;;;; Post-processing
 
-(defun ecoin-llama-test--post (buffer content &optional keep-indent)
-  "Post-process CONTENT in a temp BUFFER whose \"|\" marks point."
+(defun ecoin-llama-test--post (buffer content)
+  "Post-process CONTENT in a temp BUFFER whose \"|\" marks point; return the text."
   (with-temp-buffer
     (insert buffer)
     (goto-char (point-min))
     (search-forward "|")
     (delete-char -1)
-    (ecoin-llama--postprocess content keep-indent)))
+    (car (ecoin-llama--postprocess-replace content))))
 
 (defconst ecoin-llama-test--post-cases
   '(;; Rule 1: control tokens that leaked into the content.
@@ -1149,11 +1169,6 @@ Reply keys: :status (default 200), :body (plist or string), :delay (seconds),
       (should (= 1 (ecoin-llama-test--infills)))
       (should (= (point-max) (ecoin-item-end
                               (overlay-get ecoin--overlay 'ecoin-item)))))))
-
-(ert-deftest ecoin-llama-test-postprocess-keep-indent ()
-  (should (equal "    " (substring (ecoin-llama-test--post "    |" "        x" t)
-                                   0 4)))
-  (should (equal "        x" (ecoin-llama-test--post "    |" "        x" t))))
 
 (ert-deftest ecoin-llama-test-items-drop-empties-and-duplicates ()
   (with-temp-buffer
@@ -1311,29 +1326,28 @@ FN returns a content string or a full reply plist."
   (let ((ctx '(:prefix "" :middle "m" :suffix "\n")))
     (ecoin-llama--cache-store ctx '("a" "b" "a"))
     (ecoin-llama--cache-store ctx '("c" "d"))
-    (let ((key (ecoin-llama--cache-key "m" "\n")))
-      (should (equal '("c" "d" "a") (gethash key ecoin-llama--cache))))
+    (let ((entries (gethash (ecoin-llama--cache-key "" "\n") ecoin-llama--cache)))
+      (should (equal '("c" "d" "a") (cdr (assoc "m" entries)))))
     ;; An empty answer is an answer: asking again would give the same.
-    (ecoin-llama--cache-store '(:prefix "" :middle "n" :suffix "\n") '(""))
+    (ecoin-llama--cache-store '(:prefix "x" :middle "n" :suffix "\n") '(""))
     (should (= 2 (hash-table-count ecoin-llama--cache)))
-    (ecoin-llama--cache-store '(:prefix "" :middle "o" :suffix "\n") nil)
+    (ecoin-llama--cache-store '(:prefix "y" :middle "o" :suffix "\n") nil)
     (should (= 2 (hash-table-count ecoin-llama--cache))))
   (ecoin-llama--reset))
 
 (ert-deftest ecoin-llama-test-cache-lru-evicts-the-oldest ()
   (let ((ecoin-llama-cache-size 2))
     (ecoin-llama--reset)
-    (cl-flet ((ctx (m) (list :prefix "" :middle m :suffix "\n")))
-      (ecoin-llama--cache-store (ctx "a") '("1"))
-      (ecoin-llama--cache-store (ctx "b") '("2"))
-      ;; A lookup makes "a" the most recently used.
-      (with-temp-buffer
-        (insert "a")
-        (should (ecoin-llama--cache-lookup (ecoin-llama--context))))
-      (ecoin-llama--cache-store (ctx "c") '("3"))
-      (should (ecoin-llama--cache-has-p (ctx "a")))
-      (should-not (ecoin-llama--cache-has-p (ctx "b")))
-      (should (ecoin-llama--cache-has-p (ctx "c")))
+    ;; Distinct prefixes without newlines: one key each, no shifted keys.
+    (cl-flet ((ctx (p) (list :prefix p :middle "m" :suffix "\n")))
+      (ecoin-llama--cache-store (ctx "pa") '("1"))
+      (ecoin-llama--cache-store (ctx "pb") '("2"))
+      ;; A lookup makes "pa" the most recently used.
+      (should (ecoin-llama--cache-lookup (ctx "pa")))
+      (ecoin-llama--cache-store (ctx "pc") '("3"))
+      (should (ecoin-llama--cache-has-p (ctx "pa")))
+      (should-not (ecoin-llama--cache-has-p (ctx "pb")))
+      (should (ecoin-llama--cache-has-p (ctx "pc")))
       (should (= 2 (hash-table-count ecoin-llama--cache)))
       (should (= 2 (length ecoin-llama--cache-order))))
     (ecoin-llama--reset)))
@@ -1485,25 +1499,25 @@ The prefetch answer comes DELAY seconds late."
         (ecoin-llama-test--settle)
         (should (= 1 (ecoin-llama-test--infills)))))))
 
-(ert-deftest ecoin-llama-test-accept-line-entry-serves-the-remaining-lines ()
-  (ecoin-llama-test--with-server
-      (ecoin-llama-test--answer (lambda (_) "a()\nb()\nc()"))
-    (ecoin-llama-test--in-buffer "x = "
-      (ecoin-llama-test--show)
-      (ecoin-accept-line)
-      (should (equal "x = a()" (buffer-string)))
-      (ecoin-dismiss)
-      (ecoin--request 'auto)
-      (should (equal "\nb()\nc()" (ecoin-llama-test--ghost)))
-      (should (= 1 (ecoin-llama-test--infills)))
-      (ecoin-accept)
-      (should (equal "x = a()\nb()\nc()" (buffer-string))))))
-
 (defun ecoin-llama-test--display-and-note (text)
   "Display TEXT as the ghost at point, as the core does, and tell the backend."
   (let ((item (ecoin-make-item :text text :backend 'llama)))
     (ecoin--display item)
     (ecoin-backend-shown 'llama item)))
+
+(ert-deftest ecoin-llama-test-accept-line-entry-serves-the-remaining-lines ()
+  ;; No request ever answered this ghost: the remaining lines are seeded by
+  ;; showing it, so the server must see nothing.
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--in-buffer "x = "
+      (ecoin-llama-test--prime-ready)
+      (ecoin-llama-test--display-and-note "a()\nb()\nc()")
+      (ecoin-accept-line)
+      (should (equal "x = a()" (buffer-string)))
+      (ecoin-dismiss)
+      (ecoin--request 'auto)
+      (should (equal "\nb()\nc()" (ecoin-llama-test--ghost)))
+      (should (= 0 (ecoin-llama-test--infills))))))
 
 (defun ecoin-llama-test--type (char)
   "Type CHAR as the self-insert command does, running the core's hook."
@@ -1625,22 +1639,33 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
         (should (= 0 ecoin-llama-test--closed))))))
 
-(ert-deftest ecoin-llama-test-a-far-trigger-does-not-cancel-a-prefetch ()
-  (let ((ecoin-llama-n-suffix 1))
-    (ecoin-llama-test--with-server
-        (ecoin-llama-test--prefetch-answer "foo()" "next" 0.3)
-      (let ((ecoin-llama-prefetch t))
-        (ecoin-llama-test--in-buffer (concat (make-string 1 ?x) "(\n\n\n\n\nz(")
-          (goto-char (point-min))
-          (end-of-line)
-          (ecoin-llama-test--show)
-          (should (ecoin-llama-test--wait
-                   (lambda () (= 2 (ecoin-llama-test--infills)))))
-          (goto-char (point-max))
-          (ecoin--request 'auto)
-          (ecoin-llama-test--settle 0.1)
-          (should (= 0 ecoin-llama-test--closed))
-          (should ecoin-llama--queued))))))
+(ert-deftest ecoin-llama-test-a-trigger-elsewhere-aborts-a-prefetch-but-typing-does-not ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--answer
+       (lambda (body)
+         (if (equal (plist-get body :t_max_predict_ms) ecoin-llama-test--prefetch-ms)
+             '(:hang t)
+           "foo()\nbar()")))
+    (let ((ecoin-llama-prefetch t))
+      (ecoin-llama-test--in-buffer "x = "
+        (ecoin-llama-test--show)
+        (should (ecoin-llama-test--wait
+                 (lambda () (= 2 (ecoin-llama-test--infills)))))
+        (should (ecoin-llama--job-prefetch ecoin-llama--inflight))
+        ;; Typing the ghost's next characters keeps the prefetch's answer useful.
+        (ecoin-llama-test--type ?f)
+        (ecoin-llama-test--settle 0.1)
+        (should (= 0 ecoin-llama-test--closed))
+        (should (= 2 (ecoin-llama-test--infills)))
+        (should (ecoin-llama--job-prefetch ecoin-llama--inflight))
+        ;; A request before the prefetch's point makes its answer useless.
+        (goto-char (point-min))
+        (ecoin--request 'manual)
+        ;; Well inside the 2 s request timeout: the abort is what sends it.
+        (should (ecoin-llama-test--wait
+                 (lambda () (= 3 (ecoin-llama-test--infills)))
+                 1))
+        (should (= 1 ecoin-llama-test--closed))))))
 
 (ert-deftest ecoin-llama-test-background-needs-recent-activity ()
   (ecoin-llama-test--prime-ready)
@@ -1710,8 +1735,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
 (defun ecoin-llama-test--chunk (tag &optional lines)
   "A ring chunk of LINES (default 5) lines from the file TAG.py."
   (list :filename (format "%s.py" tag)
-        :text (concat (ecoin-llama-test--code tag (or lines 5)) "\n")
-        :time 0.0))
+        :text (concat (ecoin-llama-test--code tag (or lines 5)) "\n")))
 
 (defun ecoin-llama-test--put (ring &rest chunks)
   "Put CHUNKS straight into RING's chunks, newest last."
@@ -1753,22 +1777,26 @@ The server answers every request; nothing but a prefetch can follow SETUP."
     (when-let* ((ring (ecoin-llama--current-ring)))
       (ecoin-llama--ring-queue ring))))
 
+(defun ecoin-llama-test--similarity (a b)
+  "Set-variant Dice similarity of the texts A and B."
+  (ecoin-llama--dice (ecoin-llama--token-set a) (ecoin-llama--token-set b)))
+
 (ert-deftest ecoin-llama-test-dice-values ()
   (let ((near (lambda (a b) (< (abs (- a b)) 1e-9))))
-    (should (funcall near 1.0 (ecoin-llama--similarity "a b c" "c b a")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "a b" "c d")))
-    (should (funcall near (/ 2.0 3) (ecoin-llama--similarity "a b c" "a b d")))
-    (should (funcall near 0.8 (ecoin-llama--similarity "a b c d e" "a b c d x")))
-    (should (funcall near 1.0 (ecoin-llama--similarity "" "!! ??")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "a" "")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "a b c" "c b a")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "a b" "c d")))
+    (should (funcall near (/ 2.0 3) (ecoin-llama-test--similarity "a b c" "a b d")))
+    (should (funcall near 0.8 (ecoin-llama-test--similarity "a b c d e" "a b c d x")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "" "!! ??")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "a" "")))
     ;; The set variant: duplicates do not push it above 1 (llama.vim: 1.5).
-    (should (funcall near 1.0 (ecoin-llama--similarity "a" "a a a")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "a" "a a a")))
     ;; An underscore is part of a token, whatever the syntax table says.
-    (should (funcall near 1.0 (ecoin-llama--similarity "foo_bar" "foo_bar")))
-    (should (funcall near 0.0 (ecoin-llama--similarity "foo_bar" "foo bar")))
+    (should (funcall near 1.0 (ecoin-llama-test--similarity "foo_bar" "foo_bar")))
+    (should (funcall near 0.0 (ecoin-llama-test--similarity "foo_bar" "foo bar")))
     (with-temp-buffer
       (emacs-lisp-mode)
-      (should (funcall near 0.0 (ecoin-llama--similarity "foo_bar" "foo bar"))))))
+      (should (funcall near 0.0 (ecoin-llama-test--similarity "foo_bar" "foo bar"))))))
 
 (ert-deftest ecoin-llama-test-pick-evicts-above-0.9-and-keeps-0.9 ()
   (let ((ring (ecoin-llama--make-ring))
@@ -1855,8 +1883,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
 (ert-deftest ecoin-llama-test-serialization-order-cap-and-keys ()
   (let* ((chunks (mapcar (lambda (i)
                            (list :filename (format "f%d.py" i)
-                                 :text (concat (make-string 99 ?a) "\n")
-                                 :time 1.0))
+                                 :text (concat (make-string 99 ?a) "\n")))
                          (number-sequence 1 5)))
          (ring (ecoin-llama--make-ring :chunks chunks)))
     ;; 100 chars each: a cap of 250 keeps the two newest, oldest first.
@@ -1865,7 +1892,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (equal ["f4.py" "f5.py"]
                        (vconcat (mapcar (lambda (o) (plist-get o :filename))
                                         extra))))
-        ;; Only what the server reads: no :time.
+        ;; Only what the server reads: no other keys.
         (should (equal '(:filename :text)
                        (cl-loop for (k _) on (aref extra 0) by #'cddr
                                 collect k)))))
@@ -2483,7 +2510,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (ecoin-dismiss)
         (ecoin-llama-test--put ring (ecoin-llama-test--chunk "a"))
         (insert "x")
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 1 ecoin-llama--halvings))
         (should (= 12000 (ecoin-llama--extra-cap)))
@@ -2495,7 +2522,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (let ((ecoin-llama-extra-max-chars 8000))
           (should (= 4000 (ecoin-llama--extra-cap))))
         (insert "y")
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 6000 (ecoin-llama--extra-cap)))
         (should (= 1 (length (ecoin-llama-test--messages-matching
@@ -2511,13 +2538,13 @@ The server answers every request; nothing but a prefetch can follow SETUP."
                      :body (:error (:message "Context size has been exceeded.")))))
     (ecoin-llama-test--in-buffer "foo("
       (let ((ring (ecoin-llama--current-ring t)))
-        (ecoin--request 'manual)
+        (ecoin--request 'auto)
         (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
         (should (= 0 ecoin-llama--halvings))
         (ecoin-llama-test--put ring (ecoin-llama-test--chunk "a"))
         (dotimes (_ 2)
           (insert "x")
-          (ecoin--request 'manual)
+          (ecoin--request 'auto)
           (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight)))))
         (should (= 2 ecoin-llama--halvings))
         (should (= 1 (length (ecoin-llama-test--messages-matching "no completion"))))
@@ -2647,7 +2674,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
                      (sort (copy-sequence ecoin-llama--stat-counts)
                            (lambda (a b) (string< (symbol-name (car a))
                                                   (symbol-name (car b)))))))
-      (should (equal "1 exact, 1 typed-through, 1 misses = 67% hit"
+      (should (equal "1 exact, 1 typed-through, 1 misses = 67% hit, since reset"
                      (cdr (assoc "cache" (ecoin-llama-test--stat-rows)))))
       (ecoin-stats-reset)
       (should-not ecoin-llama--stat-counts))))
@@ -2675,7 +2702,7 @@ The server answers every request; nothing but a prefetch can follow SETUP."
         (should (ecoin-llama-test--wait
                  (lambda () (and (= 2 (ecoin-llama-test--infills))
                                  (null ecoin-llama--inflight)))))
-        (should (equal "1 prefetches, 0 warm-ups"
+        (should (equal "1 prefetches, 0 warm-ups, since reset"
                        (cdr (assoc "background" (ecoin-llama-test--stat-rows)))))
         ;; The prefetch's timings are not the user's latency to a ghost.
         (should (= 1 (ecoin--ring-count ecoin-llama--stat-timings)))
@@ -2917,6 +2944,576 @@ The server answers every request; nothing but a prefetch can follow SETUP."
     (let ((ecoin-llama-model nil))
       (should (string-match-p "model /m/q\\.gguf;"
                               (ecoin-backend-status 'llama))))))
+
+;;;; Robustness: sockets, stuck jobs, reasons, timeouts, keys
+
+(ert-deftest ecoin-llama-test-cancel-while-connecting-waits-for-the-sentinel ()
+  (ecoin-llama-test--with-server (lambda (_r) '(:hang t))
+    (let* ((conn (ecoin-llama--http (ecoin-llama--target) "GET" "/slow" nil 5
+                                    #'ignore))
+           (proc (ecoin-llama--conn-process conn))
+           (orig-status (symbol-function 'process-status))
+           (orig-delete (symbol-function 'delete-process))
+           (deleted nil))
+      (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+      (cl-letf (((symbol-function 'process-status)
+                 (lambda (p) (if (eq p proc) 'connect (funcall orig-status p))))
+                ((symbol-function 'delete-process)
+                 (lambda (p) (if (eq p proc) (push p deleted) (funcall orig-delete p)))))
+        (ecoin-llama--http-cancel conn)
+        (should-not deleted)
+        (should-not (ecoin-llama-test--http-buffers))
+        (funcall (process-sentinel proc) proc "deleted\n")
+        (should (equal (list proc) deleted))
+        (should (eq #'ignore (process-sentinel proc))))
+      (when (process-live-p proc) (funcall orig-delete proc)))))
+
+(ert-deftest ecoin-llama-test-cancel-of-an-open-socket-deletes-it-at-once ()
+  (ecoin-llama-test--with-server (lambda (_r) '(:hang t))
+    (let* ((conn (ecoin-llama--http (ecoin-llama--target) "GET" "/slow" nil 5
+                                    #'ignore))
+           (proc (ecoin-llama--conn-process conn)))
+      (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+      (ecoin-llama--http-cancel conn)
+      (should-not (process-live-p proc)))))
+
+(ert-deftest ecoin-llama-test-a-raw-byte-in-the-buffer-still-gets-a-ghost ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--in-buffer (string (unibyte-char-to-multibyte 233))
+      (ecoin--request 'manual)
+      (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+      (should (equal "ghost" (ecoin-llama-test--ghost)))
+      (should-not ecoin-llama--inflight))))
+
+(ert-deftest ecoin-llama-test-a-failed-encoding-ends-the-job-with-a-reason ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((orig (symbol-function 'ecoin-llama--encode-body)))
+      (cl-letf (((symbol-function 'ecoin-llama--encode-body)
+                 (lambda (object)
+                   (if (plist-get object :prompt)
+                       (error "encoding boom")
+                     (funcall orig object)))))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin-complete)
+          (should (ecoin-llama-test--wait
+                   (lambda () (and ecoin-llama-test--messages
+                                   (null ecoin-llama--inflight)))))
+          (should (null ecoin-llama--inflight))
+          (should (= 1 (length (ecoin-llama-test--messages-matching
+                                "encoding boom"))))))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-complete)
+        (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+        (should (equal "ghost" (ecoin-llama-test--ghost)))))))
+
+(defun ecoin-llama-test--prefix-count (message)
+  "How many \"ecoin: \" prefixes MESSAGE has."
+  (1- (length (split-string message "ecoin: "))))
+
+(defun ecoin-llama-test--manual-messages (handler &optional before timeout)
+  "Messages shown for a manual request to a server scripted by HANDLER.
+BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
+  (let (shown)
+    (ecoin-llama-test--with-server handler
+      (let ((ecoin-llama-request-timeout (or timeout 2)))
+        (ecoin-llama-test--in-buffer "foo("
+          (when before (funcall before))
+          (ecoin-complete)
+          (should (ecoin-llama-test--wait
+                   (lambda () (and ecoin-llama-test--messages
+                                   (null ecoin-llama--inflight)))))
+          (should (cl-every (lambda (m) (= 1 (ecoin-llama-test--prefix-count m)))
+                            ecoin-llama-test--messages))
+          (setq shown ecoin-llama-test--messages))))
+    shown))
+
+(defun ecoin-llama-test--props-only (props-reply &optional infill-reply)
+  "Handler: /props answers PROPS-REPLY; /infill answers INFILL-REPLY or hangs."
+  (lambda (r)
+    (if (equal (plist-get r :path) ecoin-llama--path-props)
+        props-reply
+      (or infill-reply '(:hang t)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-refused-is-unreachable ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   #'ecoin-llama-test--default-handler #'ecoin-llama-test--stop)))
+    (should (string-match-p "unreachable" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-props-503-is-loading ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (lambda (_r) '(:status 503 :body (:error (:message "Loading")))))))
+    (should (string-match-p "loading" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-props-401-names-the-api-key ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (lambda (_r) '(:status 401 :body (:error (:code 401)))))))
+    (should (string-match-p "API key" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-hang-says-no-completion-within ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (ecoin-llama-test--props-only
+                    (list :body ecoin-llama-test--props))
+                   nil 0.5)))
+    (should (string-match-p "no completion within" (car messages)))))
+
+(ert-deftest ecoin-llama-test-manual-reason-empty-completion-is-no-suggestion ()
+  (let ((messages (ecoin-llama-test--manual-messages
+                   (ecoin-llama-test--props-only
+                    (list :body ecoin-llama-test--props)
+                    '(:body (:content ""))))))
+    (should (equal "ecoin: no suggestion" (car messages)))))
+
+(ert-deftest ecoin-llama-test-timeouts-of-automatic-requests-are-reported-once ()
+  (let ((n 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body ecoin-llama-test--props)
+            (if (<= (cl-incf n) 2) '(:hang t) '(:body (:content "ghost")))))
+      (let ((ecoin-llama-request-timeout 0.5))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (string-match-p "no completion within" (ecoin-backend-status 'llama)))
+          (insert "x")
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (= 1 (length (ecoin-llama-test--messages-matching
+                                "ecoin-llama-request-timeout"))))
+          ;; A successful request clears the last error.
+          (insert "y")
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait #'ecoin-llama-test--ghost))
+          (should (string-match-p "last error none" (ecoin-backend-status 'llama))))))))
+
+(ert-deftest ecoin-llama-test-a-cancelled-request-that-times-out-is-reported-not-resent ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--props-only (list :body ecoin-llama-test--props))
+    (let ((ecoin-llama-request-timeout 0.5))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-llama-test--prime-ready)
+        (ecoin--request 'auto)
+        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+        (ecoin-backend-cancel 'llama ecoin-llama--inflight)
+        (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+        (should (equal "no completion within 0.5 s" ecoin-llama--last-error))
+        (should (= 1 (length (ecoin-llama-test--messages-matching
+                              "did not answer within 0.5 s"))))
+        (ecoin-llama-test--settle 0.3)
+        (should (= 1 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-cancelled-request-while-sleeping-is-not-resent ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--props-only
+       (list :body (plist-put (copy-sequence ecoin-llama-test--props)
+                              :is_sleeping t)))
+    (let ((ecoin-llama-request-timeout 0.5))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin-llama-test--prime-ready)
+        (ecoin--request 'auto)
+        (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+        (ecoin-backend-cancel 'llama ecoin-llama--inflight)
+        (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+        (should-not ecoin-llama--last-error)
+        (ecoin-llama-test--settle 0.3)
+        (should (= 1 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-failing-key-function-is-reported-once ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((ecoin-llama-api-key (lambda () (error "key function boom"))))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'auto)
+        (ecoin--request 'auto)
+        (should (= 1 (length (ecoin-llama-test--messages-matching
+                              "key function boom"))))
+        (should (= 0 (ecoin-llama-test--infills)))))))
+
+(ert-deftest ecoin-llama-test-a-missing-key-file-is-not-read-or-shown ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (let ((ecoin-llama-api-key "~/ecoin-no-such-key-file-xyz"))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'auto)
+        (should (= 1 (length (ecoin-llama-test--messages-matching "is not readable"))))
+        (ecoin-llama-test--settle 0.1)
+        (should (= 0 (ecoin-llama-test--infills)))
+        (should-not (ecoin-llama-test--messages-matching
+                     "ecoin-no-such-key-file-xyz"))))))
+
+(ert-deftest ecoin-llama-test-a-router-model-not-loaded-announces-loading-once ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--router-handler
+       (list :status 400 :body ecoin-llama-test--not-loaded))
+    (let ((ecoin-llama-model "m.gguf"))
+      (ecoin-llama-test--in-buffer "foo("
+        (ecoin--request 'manual)
+        (should (ecoin-llama-test--wait (lambda () (= 1 (ecoin-llama-test--infills)))))
+        (should (= 1 (length (ecoin-llama-test--messages-matching "loading"))))
+        (should-not (ecoin-llama-test--messages-matching "waking"))))))
+
+;;;; Settings changes, exclusion, projects, key files, hooks
+
+(ert-deftest ecoin-llama-test-url-change-forgets-the-server ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (ecoin-llama--cache-store '(:prefix "p" :middle "m" :suffix "s") '("x"))
+     ;; The first URL ever seen resets nothing.
+     (should (ecoin-backend-available-p 'llama))
+     (should (= 1 (hash-table-count ecoin-llama--cache)))
+     (ecoin-llama--set-state 'down "down")
+     (should-not (ecoin-backend-available-p 'llama))
+     (let ((ecoin-llama-url "http://127.0.0.1:2"))
+       (should (ecoin-backend-available-p 'llama))
+       (should-not ecoin-llama--backoff-until)
+       (should (= 0 (hash-table-count ecoin-llama--cache)))))))
+
+(ert-deftest ecoin-llama-test-model-change-forgets-the-server ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (let ((ecoin-llama-model "a.gguf"))
+       (ecoin-backend-available-p 'llama)
+       (ecoin-llama--set-state 'down "down")
+       (should-not (ecoin-backend-available-p 'llama))
+       (let ((ecoin-llama-model "b.gguf"))
+         (should (ecoin-backend-available-p 'llama))
+         (should-not ecoin-llama--backoff-until))))))
+
+(ert-deftest ecoin-llama-test-a-changed-key-clears-unauthorized ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (let ((ecoin-llama-api-key "bad"))
+       (ecoin-llama--target)
+       (ecoin-llama--set-state 'unauthorized "rejected")
+       (should-not (ecoin-backend-available-p 'llama))
+       (let ((ecoin-llama-api-key "good"))
+         (should (ecoin-backend-available-p 'llama))
+         (should (eq 'unknown ecoin-llama--state))))
+     ;; The same key keeps the failure.
+     (ecoin-llama--set-state 'unauthorized "rejected")
+     (let ((ecoin-llama-api-key "good"))
+       (should-not (ecoin-backend-available-p 'llama))))))
+
+(ert-deftest ecoin-llama-test-rings-survive-a-settings-change-until-restart ()
+  (ecoin-llama-test--with-dir dir
+    (cl-letf (((symbol-function 'message) #'ignore))
+      (let ((buffer (ecoin-llama-test--file dir "a.py" (ecoin-llama-test--code "a" 10))))
+        (ecoin-llama--note-switch buffer)
+        (should (= 1 (hash-table-count ecoin-llama--rings)))
+        (let ((ecoin-llama-url "http://127.0.0.1:1"))
+          (ecoin-backend-available-p 'llama))
+        (let ((ecoin-llama-url "http://127.0.0.1:2"))
+          (ecoin-backend-available-p 'llama)
+          (should (= 1 (hash-table-count ecoin-llama--rings))))
+        (ecoin-restart)
+        (should (= 0 (hash-table-count ecoin-llama--rings)))))))
+
+(ert-deftest ecoin-llama-test-excluded-files-leave-the-extra-context-at-once ()
+  (ecoin-llama-test--with-dir dir
+    (let* ((file (expand-file-name "a.txt" dir))
+           (ring (ecoin-llama--make-ring))
+           (names (lambda ()
+                    (mapcar (lambda (o) (plist-get o :filename))
+                            (car (ecoin-llama--ring-extra ring))))))
+      (ecoin-llama-test--put ring (list :filename "a.txt" :file file
+                                        :text "x = 1\ny = 2\nz = 3\n"))
+      (should (equal '("a.txt") (funcall names)))
+      (let ((ecoin-exclude-file-regexps '("a\\.txt\\'")))
+        (should-not (funcall names)))
+      (should (equal '("a.txt") (funcall names))))))
+
+(ert-deftest ecoin-llama-test-projects-never-share-chunks ()
+  (skip-unless (executable-find "git"))
+  (let ((real-root (symbol-function 'ecoin-llama--project-root)))
+    (ecoin-llama-test--with-dir dir
+      (cl-letf (((symbol-function 'ecoin-llama--project-root) real-root))
+        (let ((one (file-name-as-directory (expand-file-name "one" dir)))
+              (two (file-name-as-directory (expand-file-name "two" dir))))
+          (dolist (d (list one two))
+            (make-directory d t)
+            (call-process "git" nil nil nil "init" "-q" d))
+          (let ((a (ecoin-llama-test--file one "a.py" (ecoin-llama-test--code "a" 10)))
+                (b (ecoin-llama-test--file two "b.py" (ecoin-llama-test--code "b" 10))))
+            (ecoin-llama--note-switch a)
+            (ecoin-llama--note-switch b)
+            (should (equal '("a.py") (mapcar (lambda (c) (plist-get c :filename))
+                                             (ecoin-llama-test--queue a))))
+            (should (equal '("b.py") (mapcar (lambda (c) (plist-get c :filename))
+                                             (ecoin-llama-test--queue b))))
+            (should-not (eq (with-current-buffer a (ecoin-llama--current-ring))
+                            (with-current-buffer b (ecoin-llama--current-ring))))))))))
+
+(ert-deftest ecoin-llama-test-key-file-is-reread-when-it-changes ()
+  (let* ((dir (file-name-as-directory (make-temp-file "ecoin-key" t)))
+         (one (expand-file-name "one.key" dir))
+         (two (expand-file-name "two.key" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file one (insert "key-one\n"))
+          (with-temp-file two (insert "key-two-file\n"))
+          (let ((ecoin-llama-api-key one))
+            (should (equal "key-one" (ecoin-llama--api-key)))
+            (with-temp-file one (insert "key-one-changed\n"))
+            (set-file-times one (seconds-to-time (+ (float-time) 120)))
+            (should (equal "key-one-changed" (ecoin-llama--api-key)))
+            (setq ecoin-llama-api-key two)
+            (should (equal "key-two-file" (ecoin-llama--api-key)))))
+      (delete-directory dir t))))
+
+(ert-deftest ecoin-llama-test-hooks-are-installed-and-removed-on-unload ()
+  (let ((window-hooks (list 'window-buffer-change-functions)))
+    (when (boundp 'window-selection-change-functions)
+      (push 'window-selection-change-functions window-hooks))
+    (should (memq #'ecoin-llama--on-command post-command-hook))
+    (should (memq #'ecoin-llama--before-command pre-command-hook))
+    (should (memq #'ecoin-llama--on-save after-save-hook))
+    (dolist (hook window-hooks)
+      (should (memq #'ecoin-llama--on-window-change (symbol-value hook))))
+    (unwind-protect
+        (progn
+          (ecoin-llama-unload-function)
+          (should-not (memq #'ecoin-llama--on-command post-command-hook))
+          (should-not (memq #'ecoin-llama--before-command pre-command-hook))
+          (should-not (memq #'ecoin-llama--on-save after-save-hook))
+          (dolist (hook window-hooks)
+            (should-not (memq #'ecoin-llama--on-window-change (symbol-value hook)))))
+      (add-hook 'post-command-hook #'ecoin-llama--on-command)
+      (add-hook 'pre-command-hook #'ecoin-llama--before-command)
+      (add-hook 'after-save-hook #'ecoin-llama--on-save)
+      (dolist (hook window-hooks)
+        (add-hook hook #'ecoin-llama--on-window-change)))))
+
+(defun ecoin-llama-test--run-in (buffer command thunk)
+  "Call THUNK in BUFFER between the command hooks, as if it were COMMAND."
+  (with-current-buffer buffer
+    (let ((this-command command))
+      (run-hooks 'pre-command-hook)
+      (funcall thunk)
+      (run-hooks 'post-command-hook))))
+
+(ert-deftest ecoin-llama-test-text-from-an-excluded-file-is-not-credited-to-another ()
+  (ecoin-llama-test--with-dir dir
+    (let ((env (ecoin-llama-test--file dir ".env" "A=1\nB=2\nC=3\nD=4\n"))
+          (notes (ecoin-llama-test--file dir "notes.txt" "one\ntwo\nthree\nfour\n")))
+      (ecoin-llama-test--run-in env 'kill-ring-save
+                                (lambda () (kill-ring-save (point-min) (point-max))))
+      ;; As M-w without a region does: the head is still the text from .env.
+      (ecoin-llama-test--run-in notes 'kill-ring-save #'ignore)
+      (ecoin-llama--poll-kill)
+      (should-not (ecoin-llama-test--queue notes))
+      (ecoin-llama-test--run-in notes 'kill-region
+                                (lambda ()
+                                  (let ((last-command 'kill-region))
+                                    (kill-region (point-min) (+ (point-min) 4)))))
+      (should (string-prefix-p "A=1" (car kill-ring)))
+      (ecoin-llama--poll-kill)
+      (should-not (ecoin-llama-test--queue notes))
+      (ecoin-llama-test--run-in
+       notes 'kill-ring-save
+       (lambda () (kill-new (concat (ecoin-llama-test--code "n" 5) "\n"))))
+      (ecoin-llama--poll-kill)
+      (should (equal '("notes.txt")
+                     (mapcar (lambda (c) (plist-get c :filename))
+                             (ecoin-llama-test--queue notes)))))))
+
+;;;; Split replies and wake timeouts
+
+(ert-deftest ecoin-llama-test-a-split-completion-is-delivered-whole ()
+  (ecoin-llama-test--with-server
+      (ecoin-llama-test--answer (lambda (_) (list :split t :body '(:content "whole"))))
+    (ecoin-llama-test--in-buffer "foo("
+      (should (equal "whole" (ecoin-llama-test--show))))))
+
+(ert-deftest ecoin-llama-test-a-split-chunked-completion-is-delivered-whole ()
+  (let ((raw (concat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "b\r\n{\"content\":\r\n8\r\n\"whole\"}\r\n0\r\n\r\n")))
+    (ecoin-llama-test--with-server
+        (ecoin-llama-test--answer (lambda (_) (list :split t :raw raw)))
+      (ecoin-llama-test--in-buffer "foo("
+        (should (equal "whole" (ecoin-llama-test--show)))))))
+
+(ert-deftest ecoin-llama-test-a-timeout-then-sleep-wakes-once-then-gives-up ()
+  (let ((props 0) (infills 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body (if (= 1 (cl-incf props))
+                              ecoin-llama-test--props
+                            (plist-put (copy-sequence ecoin-llama-test--props)
+                                       :is_sleeping t)))
+            (cl-incf infills)
+            '(:hang t)))
+      (let ((ecoin-llama-request-timeout 0.3)
+            (ecoin-llama-wake-timeout 0.5))
+        (ecoin-llama-test--in-buffer "foo("
+          (ecoin--request 'manual)
+          (should (ecoin-llama-test--wait (lambda () (null ecoin-llama--inflight))))
+          (should (eq 'error ecoin-llama--state))
+          ;; The backend announces the error once, the manual request reports it.
+          (should (= 2 (length (ecoin-llama-test--messages-matching "did not wake up"))))
+          ;; One completion sent at the normal timeout, one at the wake timeout.
+          (should (equal '(0.5 0.3)
+                         (mapcar #'cadr (seq-filter
+                                         (lambda (c)
+                                           (equal (car c) ecoin-llama--path-infill))
+                                         ecoin-llama-test--calls))))
+          (ecoin-llama-test--settle 0.3)
+          (should (= 2 infills))
+          (should (= 3 (ecoin-llama-test--count ecoin-llama--path-props))))))))
+
+;;;; Cache, repetition and limits
+
+(defun ecoin-llama-test--letters (n)
+  "A string of N letters, cycling through the alphabet."
+  (apply #'string (cl-loop for i below n collect (+ ?a (% i 26)))))
+
+(ert-deftest ecoin-llama-test-a-cache-miss-hashes-a-few-times-in-a-long-buffer ()
+  (with-temp-buffer
+    (dotimes (i 300) (insert (format "%-60s\n" (format "line %d" i))))
+    (goto-char (point-max))
+    (ecoin-llama--cache-store (ecoin-llama--context) '("warm"))
+    (insert "z")
+    (let ((ctx (ecoin-llama--context))
+          (hashes 0)
+          (orig (symbol-function 'secure-hash)))
+      (cl-letf (((symbol-function 'secure-hash)
+                 (lambda (&rest args) (cl-incf hashes) (apply orig args))))
+        (should-not (ecoin-llama--cache-lookup ctx)))
+      (should (<= hashes 6)))))
+
+(ert-deftest ecoin-llama-test-typed-through-crosses-a-newline ()
+  (ecoin-llama-test--with-server (ecoin-llama-test--answer (lambda (_) "foo\nbar"))
+    (ecoin-llama-test--in-buffer "x = "
+      (ecoin-llama-test--show)
+      (ecoin-dismiss)
+      (insert "foo\nb")
+      (ecoin--request 'auto)
+      (should (equal "ar" (ecoin-llama-test--ghost)))
+      (should (= 1 (ecoin-llama-test--infills))))))
+
+(ert-deftest ecoin-llama-test-the-cache-keeps-the-newest-sixteen-middles ()
+  (ecoin-llama--reset)
+  (dotimes (i 17)
+    (ecoin-llama--cache-store (list :prefix "p" :middle (format "m%d" i) :suffix "s")
+                              (list (format "c%d" i))))
+  (should (= 1 (hash-table-count ecoin-llama--cache)))
+  (should (= 16 (length (gethash (ecoin-llama--cache-key "p" "s") ecoin-llama--cache))))
+  (should-not (ecoin-llama--cache-has-p (list :prefix "p" :middle "m0" :suffix "s")))
+  (should (ecoin-llama--cache-has-p (list :prefix "p" :middle "m16" :suffix "s")))
+  (ecoin-llama--reset))
+
+(ert-deftest ecoin-llama-test-repetition-needs-six-short-or-four-long-units-at-the-end ()
+  (dolist (line '("abcabcabcabcabcabc"
+                  "0123456789012345678901234567890123456789"
+                  "foo abcabcabcabcabcabc"
+                  "xx0123456789012345678901234567890123456789"))
+    (should (ecoin-llama--repetitive-p line)))
+  (dolist (line (list "abcabcabcabcabc"
+                      (apply #'concat (make-list 3 "abcdefghij"))
+                      "abcabcabcabcabcabcx"))
+    (should-not (ecoin-llama--repetitive-p line))))
+
+(ert-deftest ecoin-llama-test-repetition-check-is-fast-on-long-lines ()
+  (let ((line (concat (make-string 4000 ?A) "\""))
+        (start (float-time)))
+    (should-not (ecoin-llama--repetitive-p line))
+    (should (< (- (float-time) start) 0.5))))
+
+(ert-deftest ecoin-llama-test-a-long-line-before-point-is-cut-to-the-cap ()
+  (let* ((ecoin-llama-max-prefix-chars 100)
+         (line (ecoin-llama-test--letters 1000)))
+    (ecoin-llama-test--context (concat line "|")
+      (should (equal (substring line -100) (plist-get ctx :middle)))
+      (should (equal "" (plist-get ctx :prefix))))))
+
+(ert-deftest ecoin-llama-test-a-long-line-after-point-is-cut-to-the-cap ()
+  (let* ((ecoin-llama-max-suffix-chars 100)
+         (line (ecoin-llama-test--letters 1000)))
+    (ecoin-llama-test--context (concat "|" line "\nnext line\n")
+      (should (equal (substring line 0 100) (plist-get ctx :suffix)))
+      (should-not (string-match-p "next" (plist-get ctx :suffix))))))
+
+(ert-deftest ecoin-llama-test-no-picks-from-a-buffer-over-the-size-limit ()
+  (let ((ecoin-max-chars 100))
+    (ecoin-llama-test--with-dir dir
+      (let ((buffer (ecoin-llama-test--file dir "a.py" (ecoin-llama-test--code "a" 20))))
+        (ecoin-llama--note-switch buffer)
+        (should-not (ecoin-llama-test--queue buffer))))))
+
+(ert-deftest ecoin-llama-test-no-copies-of-more-than-the-size-limit ()
+  (let ((ecoin-max-chars 100))
+    (ecoin-llama-test--with-dir dir
+      (let ((buffer (ecoin-llama-test--file dir "a.py" "x\n")))
+        (with-current-buffer buffer
+          (let ((this-command 'kill-ring-save))
+            (run-hooks 'pre-command-hook)
+            (kill-new (concat (ecoin-llama-test--code "k" 10) "\n"))
+            (run-hooks 'post-command-hook)))
+        (ecoin-llama--poll-kill)
+        (should-not (ecoin-llama-test--queue buffer))))))
+
+(ert-deftest ecoin-llama-test-a-chunk-is-at-most-4000-chars-and-ends-in-a-newline ()
+  (ecoin-llama-test--with-dir dir
+    (let ((buffer (ecoin-llama-test--file dir "a.py" "x\n"))
+          (text (concat (mapconcat (lambda (_) (make-string 199 ?x))
+                                   (number-sequence 1 40) "\n")
+                        "\n")))
+      (with-current-buffer buffer
+        (let ((this-command 'kill-ring-save))
+          (run-hooks 'pre-command-hook)
+          (kill-new text)
+          (run-hooks 'post-command-hook)))
+      (ecoin-llama--poll-kill)
+      (let ((chunk (car (ecoin-llama-test--queue buffer))))
+        (should chunk)
+        (should (<= (length (plist-get chunk :text)) 4000))
+        (should (string-suffix-p "\n" (plist-get chunk :text)))))))
+
+(ert-deftest ecoin-llama-test-an-oversize-newest-chunk-does-not-drop-older-ones ()
+  (let* ((ecoin-llama-extra-max-chars 150)
+         (ring (ecoin-llama--make-ring
+                :chunks (list (list :filename "old.py"
+                                    :text (concat (make-string 99 ?a) "\n"))
+                              (list :filename "new.py"
+                                    :text (concat (make-string 199 ?b) "\n"))))))
+    (should (equal '("old.py")
+                   (mapcar (lambda (o) (plist-get o :filename))
+                           (car (ecoin-llama--ring-extra ring)))))))
+
+(ert-deftest ecoin-llama-test-a-queued-request-starts-when-the-one-in-flight-ends ()
+  (let ((n 0))
+    (ecoin-llama-test--with-server
+        (lambda (r)
+          (if (equal (plist-get r :path) ecoin-llama--path-props)
+              (list :body ecoin-llama-test--props)
+            (cl-incf n)
+            (if (= n 1)
+                '(:delay 0.2 :body (:content "first"))
+              '(:body (:content "second")))))
+      ;; Far longer than the answer takes: only the end of the request may start it.
+      (let ((ecoin-llama-retry-delay 5))
+        (ecoin-llama-test--in-buffer "x = "
+          (ecoin-llama-test--prime-ready)
+          (ecoin--request 'auto)
+          (should (ecoin-llama-test--wait (lambda () ecoin-llama-test--requests)))
+          (insert "y")
+          (ecoin--request 'auto)
+          (should ecoin-llama--queued)
+          (should (ecoin-llama-test--wait
+                   (lambda () (equal "second" (ecoin-llama-test--ghost)))
+                   2)))))))
+
+(ert-deftest ecoin-llama-test-the-queue-waits-while-a-ghost-shows ()
+  (ecoin-llama-test--with-server #'ecoin-llama-test--default-handler
+    (ecoin-llama-test--with-ring ring
+      (let ((chunk (ecoin-llama-test--chunk "a")))
+        (ecoin-llama--enqueue ring chunk t)
+        (ecoin-llama-test--display-and-note "foo")
+        (ecoin-llama--ring-promote)
+        (should (equal (list chunk) (ecoin-llama--ring-queue ring)))
+        (should-not (ecoin-llama--ring-chunks ring))
+        (ecoin-dismiss)
+        (ecoin-llama--ring-promote)
+        (should-not (ecoin-llama--ring-queue ring))
+        (should (equal (list chunk) (ecoin-llama--ring-chunks ring)))))))
 
 (provide 'ecoin-llama-test)
 ;;; ecoin-llama-test.el ends here
