@@ -3132,5 +3132,168 @@ BEFORE runs first; TIMEOUT overrides `ecoin-llama-request-timeout'."
         (should (= 1 (length (ecoin-llama-test--messages-matching "loading"))))
         (should-not (ecoin-llama-test--messages-matching "waking"))))))
 
+;;;; Settings changes, exclusion, projects, key files, hooks
+
+(ert-deftest ecoin-llama-test-url-change-forgets-the-server ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (ecoin-llama--cache-store '(:prefix "p" :middle "m" :suffix "s") '("x"))
+     ;; The first URL ever seen resets nothing.
+     (should (ecoin-backend-available-p 'llama))
+     (should (= 1 (hash-table-count ecoin-llama--cache)))
+     (ecoin-llama--set-state 'down "down")
+     (should-not (ecoin-backend-available-p 'llama))
+     (let ((ecoin-llama-url "http://127.0.0.1:2"))
+       (should (ecoin-backend-available-p 'llama))
+       (should-not ecoin-llama--backoff-until)
+       (should (= 0 (hash-table-count ecoin-llama--cache)))))))
+
+(ert-deftest ecoin-llama-test-model-change-forgets-the-server ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (let ((ecoin-llama-model "a.gguf"))
+       (ecoin-backend-available-p 'llama)
+       (ecoin-llama--set-state 'down "down")
+       (should-not (ecoin-backend-available-p 'llama))
+       (let ((ecoin-llama-model "b.gguf"))
+         (should (ecoin-backend-available-p 'llama))
+         (should-not ecoin-llama--backoff-until))))))
+
+(ert-deftest ecoin-llama-test-a-changed-key-clears-unauthorized ()
+  (ecoin-llama-test--no-traffic
+   (cl-letf (((symbol-function 'message) #'ignore))
+     (let ((ecoin-llama-api-key "bad"))
+       (ecoin-llama--target)
+       (ecoin-llama--set-state 'unauthorized "rejected")
+       (should-not (ecoin-backend-available-p 'llama))
+       (let ((ecoin-llama-api-key "good"))
+         (should (ecoin-backend-available-p 'llama))
+         (should (eq 'unknown ecoin-llama--state))))
+     ;; The same key keeps the failure.
+     (ecoin-llama--set-state 'unauthorized "rejected")
+     (let ((ecoin-llama-api-key "good"))
+       (should-not (ecoin-backend-available-p 'llama))))))
+
+(ert-deftest ecoin-llama-test-rings-survive-a-settings-change-until-restart ()
+  (ecoin-llama-test--with-dir dir
+    (cl-letf (((symbol-function 'message) #'ignore))
+      (let ((buffer (ecoin-llama-test--file dir "a.py" (ecoin-llama-test--code "a" 10))))
+        (ecoin-llama--note-switch buffer)
+        (should (= 1 (hash-table-count ecoin-llama--rings)))
+        (let ((ecoin-llama-url "http://127.0.0.1:1"))
+          (ecoin-backend-available-p 'llama))
+        (let ((ecoin-llama-url "http://127.0.0.1:2"))
+          (ecoin-backend-available-p 'llama)
+          (should (= 1 (hash-table-count ecoin-llama--rings))))
+        (ecoin-restart)
+        (should (= 0 (hash-table-count ecoin-llama--rings)))))))
+
+(ert-deftest ecoin-llama-test-excluded-files-leave-the-extra-context-at-once ()
+  (ecoin-llama-test--with-dir dir
+    (let* ((file (expand-file-name "a.txt" dir))
+           (ring (ecoin-llama--make-ring))
+           (names (lambda ()
+                    (mapcar (lambda (o) (plist-get o :filename))
+                            (car (ecoin-llama--ring-extra ring))))))
+      (ecoin-llama-test--put ring (list :filename "a.txt" :file file
+                                        :text "x = 1\ny = 2\nz = 3\n"))
+      (should (equal '("a.txt") (funcall names)))
+      (let ((ecoin-exclude-file-regexps '("a\\.txt\\'")))
+        (should-not (funcall names)))
+      (should (equal '("a.txt") (funcall names))))))
+
+(ert-deftest ecoin-llama-test-projects-never-share-chunks ()
+  (skip-unless (executable-find "git"))
+  (let ((real-root (symbol-function 'ecoin-llama--project-root)))
+    (ecoin-llama-test--with-dir dir
+      (cl-letf (((symbol-function 'ecoin-llama--project-root) real-root))
+        (let ((one (file-name-as-directory (expand-file-name "one" dir)))
+              (two (file-name-as-directory (expand-file-name "two" dir))))
+          (dolist (d (list one two))
+            (make-directory d t)
+            (call-process "git" nil nil nil "init" "-q" d))
+          (let ((a (ecoin-llama-test--file one "a.py" (ecoin-llama-test--code "a" 10)))
+                (b (ecoin-llama-test--file two "b.py" (ecoin-llama-test--code "b" 10))))
+            (ecoin-llama--note-switch a)
+            (ecoin-llama--note-switch b)
+            (should (equal '("a.py") (mapcar (lambda (c) (plist-get c :filename))
+                                             (ecoin-llama-test--queue a))))
+            (should (equal '("b.py") (mapcar (lambda (c) (plist-get c :filename))
+                                             (ecoin-llama-test--queue b))))
+            (should-not (eq (with-current-buffer a (ecoin-llama--current-ring))
+                            (with-current-buffer b (ecoin-llama--current-ring))))))))))
+
+(ert-deftest ecoin-llama-test-key-file-is-reread-when-it-changes ()
+  (let* ((dir (file-name-as-directory (make-temp-file "ecoin-key" t)))
+         (one (expand-file-name "one.key" dir))
+         (two (expand-file-name "two.key" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file one (insert "key-one\n"))
+          (with-temp-file two (insert "key-two-file\n"))
+          (let ((ecoin-llama-api-key one))
+            (should (equal "key-one" (ecoin-llama--api-key)))
+            (with-temp-file one (insert "key-one-changed\n"))
+            (set-file-times one (seconds-to-time (+ (float-time) 120)))
+            (should (equal "key-one-changed" (ecoin-llama--api-key)))
+            (setq ecoin-llama-api-key two)
+            (should (equal "key-two-file" (ecoin-llama--api-key)))))
+      (delete-directory dir t))))
+
+(ert-deftest ecoin-llama-test-hooks-are-installed-and-removed-on-unload ()
+  (let ((window-hooks (list 'window-buffer-change-functions)))
+    (when (boundp 'window-selection-change-functions)
+      (push 'window-selection-change-functions window-hooks))
+    (should (memq #'ecoin-llama--on-command post-command-hook))
+    (should (memq #'ecoin-llama--before-command pre-command-hook))
+    (should (memq #'ecoin-llama--on-save after-save-hook))
+    (dolist (hook window-hooks)
+      (should (memq #'ecoin-llama--on-window-change (symbol-value hook))))
+    (unwind-protect
+        (progn
+          (ecoin-llama-unload-function)
+          (should-not (memq #'ecoin-llama--on-command post-command-hook))
+          (should-not (memq #'ecoin-llama--before-command pre-command-hook))
+          (should-not (memq #'ecoin-llama--on-save after-save-hook))
+          (dolist (hook window-hooks)
+            (should-not (memq #'ecoin-llama--on-window-change (symbol-value hook)))))
+      (add-hook 'post-command-hook #'ecoin-llama--on-command)
+      (add-hook 'pre-command-hook #'ecoin-llama--before-command)
+      (add-hook 'after-save-hook #'ecoin-llama--on-save)
+      (dolist (hook window-hooks)
+        (add-hook hook #'ecoin-llama--on-window-change)))))
+
+(ert-deftest ecoin-llama-test-a-kill-that-appends-to-another-copy-is-not-credited ()
+  (ecoin-llama-test--with-dir dir
+    ;; Not excluded here: the copy from .env is a real kill source.
+    (let* ((ecoin-exclude-file-regexps nil)
+           (env (ecoin-llama-test--file dir ".env" "A=1\nB=2\nC=3\nD=4\n"))
+           (notes (ecoin-llama-test--file dir "notes.txt" "one\ntwo\nthree\nfour\n"))
+           (run (lambda (buffer command thunk)
+                  (with-current-buffer buffer
+                    (let ((this-command command))
+                      (run-hooks 'pre-command-hook)
+                      (funcall thunk)
+                      (run-hooks 'post-command-hook))))))
+      (funcall run env 'kill-ring-save
+               (lambda () (kill-ring-save (point-min) (point-max))))
+      ;; A command that leaves the kill ring alone keeps the recorded source.
+      (funcall run notes 'kill-ring-save #'ignore)
+      ;; Appending to the copy of .env from notes.txt.
+      (funcall run notes 'kill-region
+               (lambda ()
+                 (let ((last-command 'kill-region))
+                   (kill-region (point-min) (+ (point-min) 4)))))
+      (ecoin-llama--poll-kill)
+      (should-not (ecoin-llama-test--queue env))
+      (should-not (ecoin-llama-test--queue notes))
+      ;; A normal copy from notes.txt is still picked.
+      (funcall run notes 'kill-ring-save
+               (lambda () (kill-new (concat (ecoin-llama-test--code "n" 5) "\n"))))
+      (ecoin-llama--poll-kill)
+      (should (equal '("notes.txt")
+                     (mapcar (lambda (c) (plist-get c :filename))
+                             (ecoin-llama-test--queue notes)))))))
+
 (provide 'ecoin-llama-test)
 ;;; ecoin-llama-test.el ends here
